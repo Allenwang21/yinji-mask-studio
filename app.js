@@ -1,0 +1,1245 @@
+/* 隐迹 Mask Studio — 本地 PDF / 图片智能打码工作台 */
+(function () {
+  'use strict';
+
+  // ==================== 工具函数 ====================
+  const $ = (id) => document.getElementById(id);
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const escapeHTML = (s) => String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+  let _uid = 0;
+  const uid = () => 'r' + (++_uid) + Date.now().toString(36).slice(-4);
+
+  const TYPE_LABEL = { mosaic: '马赛克', blur: '高斯模糊', solid: '纯色遮挡' };
+  const TYPE_ICON = { mosaic: 'i-grid', blur: 'i-sparkle', solid: 'i-draw' };
+
+  function toast(msg) {
+    const t = $('toast');
+    $('toastText').textContent = msg;
+    t.classList.add('show');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => t.classList.remove('show'), 2600);
+  }
+
+  function download(url, filename) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function setRangeFill(input) {
+    const min = Number(input.min), max = Number(input.max);
+    input.style.setProperty('--pct', ((Number(input.value) - min) / (max - min) * 100) + '%');
+  }
+
+  // ==================== 全局状态 ====================
+  // docs：已上传的文档集合；其余文档级状态通过访问器委托给当前活动文档，
+  // 使每个文档的高亮、打码、历史与搜索结果彼此隔离。
+  const state = {
+    docs: [],
+    activeDocId: null,
+    tool: 'draw',
+    maskType: 'mosaic',
+    intensity: 12,
+    solidColor: '#111827',
+    zoom: 1,
+    view: 'after',
+    showOcr: true,
+    ocrLang: 'chi_sim+eng',
+    sensitiveWords: ['身份证号', '手机号', '银行卡号', '密码', '机密'],
+    drag: null,
+    comparePos: 50,
+    ocrBusy: false
+  };
+
+  Object.defineProperties(state, {
+    doc: {
+      get() { return state.docs.find((d) => d.id === state.activeDocId) || null; },
+      set(v) {
+        if (!v) { state.activeDocId = null; return; }
+        if (!state.docs.includes(v)) state.docs.push(v);
+        state.activeDocId = v.id;
+      }
+    },
+    currentPage: {
+      get() { return state.doc ? state.doc.currentPage : 0; },
+      set(v) { if (state.doc) state.doc.currentPage = v; }
+    },
+    matches: {
+      get() { return state.doc ? state.doc.matches : []; },
+      set(v) { if (state.doc) state.doc.matches = v; }
+    },
+    activeMatch: {
+      get() { return state.doc ? state.doc.activeMatch : -1; },
+      set(v) { if (state.doc) state.doc.activeMatch = v; }
+    },
+    selectedRegionId: {
+      get() { return state.doc ? state.doc.selectedRegionId : null; },
+      set(v) { if (state.doc) state.doc.selectedRegionId = v; }
+    },
+    history: {
+      get() { return state.doc ? state.doc.history : []; },
+      set(v) { if (state.doc) state.doc.history = v; }
+    },
+    historyIndex: {
+      get() { return state.doc ? state.doc.historyIndex : -1; },
+      set(v) { if (state.doc) state.doc.historyIndex = v; }
+    }
+  });
+
+  const activeDoc = () => state.doc;
+
+  const dom = {
+    viewer: $('viewer'), stack: $('canvasStack'), main: $('mainCanvas'), before: $('beforeCanvas'),
+    compareLine: $('compareLine'), dropzone: $('dropzone'), fileInput: $('fileInput')
+  };
+  const activePointers = new Map();
+  let pinch = null;
+
+  // ==================== 文档加载 ====================
+  function makePage(canvas) {
+    return {
+      canvas, width: canvas.width, height: canvas.height,
+      regions: [], ocr: [], lines: [], ocrDone: false
+    };
+  }
+
+  async function loadPDFFile(file) {
+    if (!window.pdfjsLib) throw new Error('PDF 解析组件未加载，请检查网络后刷新');
+    const buf = await file.arrayBuffer();
+    const task = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+    const pdf = await task.promise;
+    const pages = [];
+    const SCALE = 2;
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      const vp = page.getViewport({ scale: SCALE });
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      pages.push(makePage(canvas));
+    }
+    return pages;
+  }
+
+  function loadImageFile(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxSide = 4200;
+          const s = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+          const w = Math.max(1, Math.round(img.naturalWidth * s));
+          const h = Math.max(1, Math.round(img.naturalHeight * s));
+          const canvas = document.createElement('canvas');
+          canvas.width = w; canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          URL.revokeObjectURL(url);
+          resolve([makePage(canvas)]);
+        } catch (e) { URL.revokeObjectURL(url); reject(e); }
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('图片解码失败')); };
+      img.src = url;
+    });
+  }
+
+  function makeDoc(name, type, pages) {
+    return {
+      id: uid(), name, type, pages,
+      currentPage: 0, selectedRegionId: null,
+      matches: [], activeMatch: -1,
+      history: [], historyIndex: -1
+    };
+  }
+
+  async function loadFiles(files) {
+    const list = Array.from(files || []).filter(Boolean);
+    if (!list.length) return;
+    const valid = list.filter((f) => {
+      const ext = (f.name.split('.').pop() || '').toLowerCase();
+      return ['pdf', 'jpg', 'jpeg', 'png'].includes(ext);
+    });
+    if (!valid.length) { toast('仅支持 PDF、JPG、PNG 文件'); return; }
+    toast(`正在解析 ${valid.length} 个文档…`);
+    const loaded = [];
+    for (const file of valid) {
+      try {
+        const ext = (file.name.split('.').pop() || '').toLowerCase();
+        const pages = ext === 'pdf' ? await loadPDFFile(file) : await loadImageFile(file);
+        if (!pages.length) throw new Error('文档中没有页面');
+        const doc = makeDoc(file.name, ext === 'pdf' ? 'pdf' : 'image', pages);
+        state.docs.push(doc);
+        snapshot(doc);
+        loaded.push(doc);
+      } catch (e) {
+        console.error(e);
+        toast(`「${file.name}」打开失败：${(e.message || '未知错误')}`);
+      }
+    }
+    if (!loaded.length) return;
+    // 激活最后载入的文档
+    state.activeDocId = loaded[loaded.length - 1].id;
+    state.currentPage = 0;
+    state.selectedRegionId = null;
+    state.matches = [];
+    state.activeMatch = -1;
+    state.history = [];
+    state.historyIndex = -1;
+    snapshot();
+    dom.dropzone.hidden = true;
+    fitZoom();
+    renderAll();
+    toast(`已载入 ${loaded.length} 个文档，共 ${state.docs.length} 个`);
+  }
+
+  // 切换活动文档（各文档状态保留在自身对象上，互不干扰）
+  function switchDoc(id) {
+    if (id === state.activeDocId) { closeDrawers(); return; }
+    if (!state.docs.some((d) => d.id === id)) return;
+    state.activeDocId = id;
+    state.drag = null;
+    activePointers.clear();
+    pinch = null;
+    $('searchInput').value = '';
+    closeDrawers();
+    fitZoom();
+    renderAll();
+    const d = activeDoc();
+    toast(`已切换到「${d ? d.name : '文档'}」`);
+  }
+
+  // 关闭单个文档；关闭当前文档时自动切换到相邻文档
+  function closeDoc(id) {
+    const idx = state.docs.findIndex((d) => d.id === id);
+    if (idx < 0) return;
+    const name = state.docs[idx].name;
+    state.docs.splice(idx, 1);
+    if (state.activeDocId === id) {
+      const next = state.docs[Math.min(idx, state.docs.length - 1)];
+      state.activeDocId = next ? next.id : null;
+      state.drag = null;
+      activePointers.clear();
+      pinch = null;
+      $('searchInput').value = '';
+    }
+    if (!state.docs.length) dom.dropzone.hidden = false;
+    fitZoom();
+    renderAll();
+    toast(`已关闭「${name}」`);
+  }
+
+  // ==================== 历史记录 ====================
+  function snapshot(doc) {
+    const d = doc || state.doc;
+    if (!d) return;
+    const snap = JSON.stringify(d.pages.map((p) => p.regions));
+    d.history = d.history.slice(0, d.historyIndex + 1);
+    d.history.push(snap);
+    if (d.history.length > 120) d.history.shift();
+    d.historyIndex = d.history.length - 1;
+    updateHistoryButtons();
+  }
+
+  function restoreHistory(index) {
+    const d = state.doc;
+    if (!d || index < 0 || index >= d.history.length) return;
+    const data = JSON.parse(d.history[index]);
+    d.pages.forEach((p, i) => { p.regions = data[i] || []; });
+    d.historyIndex = index;
+    if (!currentPage().regions.some((r) => r.id === state.selectedRegionId)) state.selectedRegionId = null;
+    render(); renderRegionList(); updateHistoryButtons(); updateStatus();
+  }
+
+  function undo() { if (state.historyIndex > 0) restoreHistory(state.historyIndex - 1); }
+  function redo() { if (state.historyIndex < state.history.length - 1) restoreHistory(state.historyIndex + 1); }
+
+  function updateHistoryButtons() {
+    $('undoBtn').disabled = state.historyIndex <= 0;
+    $('redoBtn').disabled = state.historyIndex >= state.history.length - 1;
+  }
+
+  const currentPage = () => state.doc ? state.doc.pages[state.currentPage] : null;
+
+  // ==================== 画布渲染 ====================
+  let renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => { renderQueued = false; render(); });
+  }
+
+  function applyMasks(ctx, page) {
+    for (const r of page.regions) {
+      if (r.w < 2 || r.h < 2) continue;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(r.x, r.y, r.w, r.h); ctx.clip();
+
+      if (r.type === 'solid') {
+        ctx.fillStyle = r.color || '#111827';
+        ctx.fillRect(r.x, r.y, r.w, r.h);
+      } else if (r.type === 'mosaic') {
+        const block = Math.max(2, r.intensity || 12);
+        const tw = Math.max(1, Math.round(r.w / block));
+        const th = Math.max(1, Math.round(r.h / block));
+        const tmp = document.createElement('canvas');
+        tmp.width = tw; tmp.height = th;
+        const tc = tmp.getContext('2d');
+        tc.imageSmoothingEnabled = true;
+        tc.drawImage(page.canvas, r.x, r.y, r.w, r.h, 0, 0, tw, th);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(tmp, 0, 0, tw, th, r.x, r.y, r.w, r.h);
+        ctx.imageSmoothingEnabled = true;
+      } else if (r.type === 'blur') {
+        const radius = Math.max(1, (r.intensity || 12) * 0.45);
+        const pad = Math.ceil(radius * 2.5) + 4;
+        const tmp = document.createElement('canvas');
+        tmp.width = Math.max(1, Math.round(r.w) + pad * 2);
+        tmp.height = Math.max(1, Math.round(r.h) + pad * 2);
+        const tc = tmp.getContext('2d');
+        tc.imageSmoothingEnabled = true;
+        tc.filter = `blur(${radius}px)`;
+        tc.drawImage(page.canvas, r.x - pad, r.y - pad, tmp.width, tmp.height, 0, 0, tmp.width, tmp.height);
+        tc.filter = 'none';
+        ctx.drawImage(tmp, r.x - pad, r.y - pad);
+      }
+      ctx.restore();
+    }
+  }
+
+  function strokeRect(ctx, x, y, w, h, lw) {
+    ctx.lineWidth = lw;
+    ctx.strokeRect(x + lw / 2, y + lw / 2, Math.max(0, w - lw), Math.max(0, h - lw));
+  }
+
+  function drawOverlays(ctx, page) {
+    const lw = Math.max(1, 1.4 / state.zoom);
+
+    // 关键词高亮：严格限定为搜索/敏感词命中的 OCR 关键词，未命中内容一律不高亮
+    if (state.showOcr && state.matches.length) {
+      ctx.save();
+      state.matches.forEach((m, i) => {
+        const b = m.bbox;
+        const active = i === state.activeMatch;
+        ctx.fillStyle = active ? 'rgba(22,169,122,.16)' : 'rgba(22,169,122,.07)';
+        ctx.fillRect(b.x0 - 3, b.y0 - 3, b.x1 - b.x0 + 6, b.y1 - b.y0 + 6);
+        ctx.strokeStyle = active ? 'rgba(22,169,122,1)' : 'rgba(22,169,122,.65)';
+        ctx.setLineDash(active ? [] : [6 / state.zoom, 4 / state.zoom]);
+        strokeRect(ctx, b.x0 - 3, b.y0 - 3, b.x1 - b.x0 + 6, b.y1 - b.y0 + 6, lw * (active ? 2.2 : 1.5));
+      });
+      ctx.restore();
+    }
+
+    // 打码区域
+    for (const r of page.regions) {
+      const selected = r.id === state.selectedRegionId;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,255,255,.92)';
+      strokeRect(ctx, r.x, r.y, r.w, r.h, lw * 2.6);
+      ctx.strokeStyle = selected ? 'rgba(90,91,229,1)' : 'rgba(90,91,229,.72)';
+      ctx.setLineDash(selected ? [] : [7 / state.zoom, 4 / state.zoom]);
+      strokeRect(ctx, r.x, r.y, r.w, r.h, lw * (selected ? 2 : 1.3));
+      ctx.restore();
+    }
+
+    // 选中区域缩放手柄
+    const sel = page.regions.find((r) => r.id === state.selectedRegionId);
+    if (sel && state.tool === 'select') {
+      const s = 8 / state.zoom;
+      const pts = [[sel.x, sel.y], [sel.x + sel.w, sel.y], [sel.x + sel.w, sel.y + sel.h], [sel.x, sel.y + sel.h]];
+      ctx.save();
+      for (const [px, py] of pts) {
+        ctx.fillStyle = '#fff';
+        ctx.strokeStyle = '#5A5BE5';
+        ctx.lineWidth = 1.6 / state.zoom;
+        ctx.fillRect(px - s / 2, py - s / 2, s, s);
+        ctx.strokeRect(px - s / 2, py - s / 2, s, s);
+      }
+      ctx.restore();
+    }
+
+    // 正在框选的临时区域
+    if (state.drag && state.drag.mode === 'create' && state.drag.temp) {
+      const r = state.drag.temp;
+      ctx.save();
+      ctx.fillStyle = 'rgba(90,91,229,.12)';
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = '#5A5BE5';
+      ctx.setLineDash([6 / state.zoom, 4 / state.zoom]);
+      strokeRect(ctx, r.x, r.y, r.w, r.h, lw * 1.8);
+      ctx.restore();
+    }
+  }
+
+  function render() {
+    const page = currentPage();
+    if (!page) {
+      dom.main.width = dom.main.height = 1;
+      dom.before.width = dom.before.height = 1;
+      dom.stack.style.width = dom.stack.style.height = '0px';
+      return;
+    }
+
+    if (dom.main.width !== page.width) dom.main.width = page.width;
+    if (dom.main.height !== page.height) dom.main.height = page.height;
+    const ctx = dom.main.getContext('2d');
+    ctx.clearRect(0, 0, page.width, page.height);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, page.width, page.height);
+    ctx.drawImage(page.canvas, 0, 0);
+    if (state.view !== 'before') applyMasks(ctx, page);
+    drawOverlays(ctx, page);
+
+    if (state.view === 'compare') {
+      if (dom.before.width !== page.width) dom.before.width = page.width;
+      if (dom.before.height !== page.height) dom.before.height = page.height;
+      const bctx = dom.before.getContext('2d');
+      bctx.clearRect(0, 0, page.width, page.height);
+      bctx.fillStyle = '#fff';
+      bctx.fillRect(0, 0, page.width, page.height);
+      bctx.drawImage(page.canvas, 0, 0);
+      dom.before.style.clipPath = `inset(0 ${100 - state.comparePos}% 0 0)`;
+      dom.compareLine.style.left = state.comparePos + '%';
+    }
+
+    const dw = Math.max(1, Math.round(page.width * state.zoom));
+    const dh = Math.max(1, Math.round(page.height * state.zoom));
+    dom.main.style.width = dw + 'px'; dom.main.style.height = dh + 'px';
+    dom.before.style.width = dw + 'px'; dom.before.style.height = dh + 'px';
+    dom.stack.style.width = dw + 'px'; dom.stack.style.height = dh + 'px';
+    dom.stack.classList.toggle('compare', state.view === 'compare');
+    dom.stack.classList.toggle('tool-select', state.tool === 'select');
+    dom.stack.classList.toggle('tool-pan', state.tool === 'pan');
+  }
+
+  // ==================== 缩放 ====================
+  function setZoom(z) {
+    const page = currentPage();
+    if (!page) return;
+    const next = clamp(Math.round(z * 100) / 100, 0.1, 6);
+    if (next === state.zoom) return;
+    const vr = dom.viewer.getBoundingClientRect();
+    const mr = dom.main.getBoundingClientRect();
+    const cx = vr.left + vr.width / 2;
+    const cy = vr.top + vr.height / 2;
+    const px = (cx - mr.left) / state.zoom;
+    const py = (cy - mr.top) / state.zoom;
+    state.zoom = next;
+    render();
+    const nr = dom.main.getBoundingClientRect();
+    dom.viewer.scrollLeft += (nr.left + px * state.zoom) - cx;
+    dom.viewer.scrollTop += (nr.top + py * state.zoom) - cy;
+    $('zoomValue').textContent = Math.round(state.zoom * 100) + '%';
+  }
+
+  function fitZoom() {
+    const page = currentPage();
+    if (!page) return;
+    const vw = dom.viewer.clientWidth - 84;
+    const vh = dom.viewer.clientHeight - 84;
+    state.zoom = clamp(Math.min(vw / page.width, vh / page.height), 0.1, 3);
+    state.zoom = Math.round(state.zoom * 100) / 100;
+    $('zoomValue').textContent = Math.round(state.zoom * 100) + '%';
+    dom.viewer.scrollLeft = 0; dom.viewer.scrollTop = 0;
+    render();
+  }
+
+  // ==================== 区域操作 ====================
+  function addRegion(rect, type) {
+    const page = currentPage();
+    if (!page) return null;
+    const r = {
+      id: uid(),
+      x: Math.round(rect.x), y: Math.round(rect.y),
+      w: Math.max(4, Math.round(rect.w)), h: Math.max(4, Math.round(rect.h)),
+      type: type || state.maskType,
+      intensity: state.intensity,
+      color: state.solidColor
+    };
+    page.regions.push(r);
+    state.selectedRegionId = r.id;
+    return r;
+  }
+
+  function removeRegion(id) {
+    const page = currentPage();
+    if (!page) return;
+    const i = page.regions.findIndex((r) => r.id === id);
+    if (i < 0) return;
+    page.regions.splice(i, 1);
+    if (state.selectedRegionId === id) state.selectedRegionId = null;
+    snapshot(); renderAll();
+  }
+
+  function clearRegions() {
+    const page = currentPage();
+    if (!page || !page.regions.length) return;
+    page.regions = [];
+    state.selectedRegionId = null;
+    snapshot(); renderAll();
+    toast('已清空当前页打码区域');
+  }
+
+  function pointFromEvent(e) {
+    const rect = dom.main.getBoundingClientRect();
+    const page = currentPage();
+    return {
+      x: clamp((e.clientX - rect.left) / state.zoom, 0, page.width),
+      y: clamp((e.clientY - rect.top) / state.zoom, 0, page.height)
+    };
+  }
+
+  function hitTest(p) {
+    const page = currentPage();
+    const tol = 10 / state.zoom;
+    const sel = page.regions.find((r) => r.id === state.selectedRegionId);
+    if (sel && state.tool === 'select') {
+      const corners = [
+        ['nw', sel.x, sel.y], ['ne', sel.x + sel.w, sel.y],
+        ['se', sel.x + sel.w, sel.y + sel.h], ['sw', sel.x, sel.y + sel.h]
+      ];
+      for (const [h, cx, cy] of corners) {
+        if (Math.abs(p.x - cx) <= tol && Math.abs(p.y - cy) <= tol) return { mode: 'resize', region: sel, handle: h };
+      }
+    }
+    for (let i = page.regions.length - 1; i >= 0; i--) {
+      const r = page.regions[i];
+      if (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) return { mode: 'move', region: r };
+    }
+    return null;
+  }
+
+  function onPointerDown(e) {
+    if (!state.doc) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size === 2) {
+      const pts = [...activePointers.values()];
+      pinch = { dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1, zoom: state.zoom };
+      state.drag = null;
+      dom.stack.classList.remove('panning');
+      return;
+    }
+    if (pinch || e.button !== 0) return;
+    if (e.target.closest && e.target.closest('#compareLine')) return;
+
+    if (state.tool === 'pan') {
+      state.drag = {
+        mode: 'pan', sx: e.clientX, sy: e.clientY,
+        left: dom.viewer.scrollLeft, top: dom.viewer.scrollTop
+      };
+      dom.stack.classList.add('panning');
+      dom.stack.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const p = pointFromEvent(e);
+    const page = currentPage();
+    const hit = hitTest(p);
+
+    if (hit) {
+      state.selectedRegionId = hit.region.id;
+      state.drag = {
+        mode: hit.mode, handle: hit.handle, id: hit.region.id,
+        sx: p.x, sy: p.y,
+        orig: { x: hit.region.x, y: hit.region.y, w: hit.region.w, h: hit.region.h },
+        changed: false
+      };
+      dom.stack.setPointerCapture(e.pointerId);
+      render(); renderRegionList();
+      return;
+    }
+
+    if (state.tool === 'draw') {
+      state.selectedRegionId = null;
+      state.drag = { mode: 'create', sx: p.x, sy: p.y, temp: { x: p.x, y: p.y, w: 0, h: 0 }, changed: false };
+      dom.stack.setPointerCapture(e.pointerId);
+      render(); renderRegionList();
+    } else {
+      state.selectedRegionId = null;
+      render(); renderRegionList();
+    }
+  }
+
+  function onPointerMove(e) {
+    if (activePointers.has(e.pointerId)) activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && activePointers.size >= 2) {
+      const pts = [...activePointers.values()].slice(0, 2);
+      const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      setZoom(pinch.zoom * d / pinch.dist);
+      return;
+    }
+    if (!state.drag || !state.doc) return;
+    if (state.drag.mode === 'pan') {
+      dom.viewer.scrollLeft = state.drag.left - (e.clientX - state.drag.sx);
+      dom.viewer.scrollTop = state.drag.top - (e.clientY - state.drag.sy);
+      return;
+    }
+    const p = pointFromEvent(e);
+    const d = state.drag;
+    const page = currentPage();
+    const dx = p.x - d.sx, dy = p.y - d.sy;
+
+    if (d.mode === 'create') {
+      d.temp = {
+        x: Math.min(d.sx, p.x), y: Math.min(d.sy, p.y),
+        w: Math.abs(dx), h: Math.abs(dy)
+      };
+      d.changed = Math.hypot(dx, dy) > 5 / state.zoom;
+      scheduleRender();
+    } else {
+      const r = page.regions.find((x) => x.id === d.id);
+      if (!r) return;
+      const min = 10 / state.zoom;
+      if (d.mode === 'move') {
+        r.x = Math.round(clamp(d.orig.x + dx, 0, page.width - r.w));
+        r.y = Math.round(clamp(d.orig.y + dy, 0, page.height - r.h));
+      } else {
+        let { x, y, w, h } = d.orig;
+        if (d.handle.includes('w')) { const nx = clamp(d.orig.x + dx, 0, d.orig.x + d.orig.w - min); w = d.orig.w + (d.orig.x - nx); x = nx; }
+        if (d.handle.includes('e')) { w = clamp(d.orig.w + dx, min, page.width - d.orig.x); }
+        if (d.handle.includes('n')) { const ny = clamp(d.orig.y + dy, 0, d.orig.y + d.orig.h - min); h = d.orig.h + (d.orig.y - ny); y = ny; }
+        if (d.handle.includes('s')) { h = clamp(d.orig.h + dy, min, page.height - d.orig.y); }
+        r.x = Math.round(x); r.y = Math.round(y); r.w = Math.round(w); r.h = Math.round(h);
+      }
+      d.changed = Math.abs(dx) + Math.abs(dy) > 1;
+      scheduleRender();
+    }
+  }
+
+  function onPointerUp(e) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) pinch = null;
+    dom.stack.classList.remove('panning');
+    if (!state.drag) return;
+    const d = state.drag;
+    state.drag = null;
+    try { dom.stack.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (d.mode === 'pan') return;
+
+    let added = false;
+    // 仅当真实拖拽形成框选时才创建打码区域；单击不生成任何区域
+    if (d.mode === 'create' && state.doc && d.changed) {
+      const rect = d.temp;
+      if (rect.w >= 3 && rect.h >= 3) {
+        addRegion(rect);
+        added = true;
+      }
+    }
+    if (added && state.view === 'before') {
+      state.view = 'after';
+      document.querySelectorAll('#viewSegment button').forEach((x) => x.classList.toggle('active', x.dataset.view === 'after'));
+    }
+    if (d.changed || added) snapshot();
+    renderAll();
+  }
+
+  // ==================== OCR ====================
+  function statusText(s) {
+    return ({
+      'loading tesseract core': '正在加载识别核心',
+      'initializing tesseract': '正在初始化识别引擎',
+      'loading language traineddata': '正在加载语言模型',
+      'initializing api': '正在准备识别接口',
+      'recognizing text': '正在识别文字'
+    })[s] || '处理中';
+  }
+
+  function makeLine(words) {
+    words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+    const joined = words.map((w) => w.text).join('');
+    const isAscii = /^[\x20-\x7E]+$/.test(joined);
+    const sep = isAscii && words.length > 1 ? ' ' : '';
+    let text = '';
+    const spans = [];
+    words.forEach((w, i) => {
+      if (i && sep) text += sep;
+      const start = text.length;
+      text += w.text;
+      spans.push({ start, end: text.length, bbox: w.bbox });
+    });
+    return {
+      text, spans,
+      bbox: {
+        x0: Math.min(...words.map((w) => w.bbox.x0)),
+        y0: Math.min(...words.map((w) => w.bbox.y0)),
+        x1: Math.max(...words.map((w) => w.bbox.x1)),
+        y1: Math.max(...words.map((w) => w.bbox.y1))
+      },
+      words: words.map((w) => ({ text: w.text, bbox: w.bbox })),
+      conf: words.reduce((a, w) => a + (w.conf || 0), 0) / words.length
+    };
+  }
+
+  // 仅根据命中的关键词字符区间，计算其精确边界框（不使用整行框）
+  function keywordBBox(line, pos, len) {
+    const end = pos + len;
+    const hits = (line.spans || []).filter((s) => s.start < end && s.end > pos);
+    if (!hits.length) return line.bbox;
+    return {
+      x0: Math.min(...hits.map((s) => s.bbox.x0)),
+      y0: Math.min(...hits.map((s) => s.bbox.y0)),
+      x1: Math.max(...hits.map((s) => s.bbox.x1)),
+      y1: Math.max(...hits.map((s) => s.bbox.y1))
+    };
+  }
+
+  function groupLines(words) {
+    const valid = words.filter((w) => w.text && w.text.trim() && w.bbox);
+    if (!valid.length) return [];
+    valid.sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
+    const lines = [];
+    let cur = [valid[0]];
+    let box = { ...valid[0].bbox };
+    for (let i = 1; i < valid.length; i++) {
+      const b = valid[i].bbox;
+      const h1 = Math.max(6, box.y1 - box.y0);
+      const h2 = Math.max(6, b.y1 - b.y0);
+      const overlap = Math.min(box.y1, b.y1) - Math.max(box.y0, b.y0);
+      const centerDelta = Math.abs((b.y0 + b.y1) / 2 - (box.y0 + box.y1) / 2);
+      const minH = Math.min(h1, h2);
+      if (overlap > minH * 0.35 || centerDelta <= minH * 0.5) {
+        cur.push(valid[i]);
+        box = {
+          x0: Math.min(box.x0, b.x0), y0: Math.min(box.y0, b.y0),
+          x1: Math.max(box.x1, b.x1), y1: Math.max(box.y1, b.y1)
+        };
+      } else {
+        lines.push(makeLine(cur));
+        cur = [valid[i]];
+        box = { ...b };
+      }
+    }
+    lines.push(makeLine(cur));
+    return lines;
+  }
+
+  async function runOcr() {
+    const page = currentPage();
+    if (!page || state.ocrBusy) return;
+    if (!window.Tesseract) { toast('OCR 组件未加载，请检查网络后刷新'); return; }
+    let ocrTimer;
+    state.ocrBusy = true;
+    $('ocrOverlay').hidden = false;
+    $('ocrBtn').disabled = true;
+    $('ocrStatus').textContent = '准备中';
+    $('ocrProgress').style.width = '0%';
+    try {
+      const asset = (p) => new URL(p, location.href).href;
+      const timeout = new Promise((_, reject) => {
+        ocrTimer = setTimeout(() => reject(new Error('识别超时，请刷新页面后重试')), 120000);
+      });
+      const job = Tesseract.recognize(page.canvas, state.ocrLang, {
+        workerPath: asset('vendor/tesseract-worker.min.js'),
+        workerBlobURL: false,
+        corePath: asset('vendor/core'),
+        langPath: asset('vendor/lang'),
+        logger: (m) => {
+          const pct = Math.round((m.progress || 0) * 100);
+          $('ocrStatus').textContent = statusText(m.status) + (m.status === 'recognizing text' || m.status === 'loading language traineddata' ? ' ' + pct + '%' : '');
+          $('ocrProgress').style.width = pct + '%';
+        }
+      });
+      const { data } = await Promise.race([job, timeout]);
+      clearTimeout(ocrTimer);
+      page.ocr = (data.words || []).map((w) => ({
+        text: w.text,
+        bbox: { x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 },
+        conf: w.confidence
+      }));
+      page.lines = groupLines(page.ocr);
+      page.ocrDone = true;
+      runSearch();
+      renderOcrUI();
+      toast(`识别完成：${page.lines.length} 个文本框`);
+    } catch (e) {
+      console.error(e);
+      toast('识别失败：' + (e.message || '未知错误'));
+    } finally {
+      clearTimeout(ocrTimer);
+      state.ocrBusy = false;
+      $('ocrOverlay').hidden = true;
+      $('ocrBtn').disabled = false;
+      render(); updateStatus();
+    }
+  }
+
+  // ==================== 搜索与批量打码 ====================
+  function runSearch() {
+    const page = currentPage();
+    const q = $('searchInput').value.trim();
+    if (!page || !page.lines.length || !q) {
+      state.matches = []; state.activeMatch = -1;
+    } else {
+      const lower = q.toLowerCase();
+      state.matches = page.lines.map((line, i) => {
+        const pos = line.text.toLowerCase().indexOf(lower);
+        if (pos < 0) return null;
+        return { lineIndex: i, text: line.text, bbox: keywordBBox(line, pos, q.length), pos };
+      }).filter(Boolean);
+      state.activeMatch = state.matches.length ? 0 : -1;
+    }
+    renderOcrUI(); render(); updateSearchUI();
+    if (q && state.matches.length) toast(`找到 ${state.matches.length} 处匹配`);
+  }
+
+  function rectForMatch(m) {
+    const page = currentPage();
+    const pad = Math.max(2, (m.bbox.y1 - m.bbox.y0) * 0.12);
+    return {
+      x: clamp(m.bbox.x0 - pad, 0, page.width),
+      y: clamp(m.bbox.y0 - pad, 0, page.height),
+      w: clamp(m.bbox.x1 - m.bbox.x0 + pad * 2, 4, page.width),
+      h: clamp(m.bbox.y1 - m.bbox.y0 + pad * 2, 4, page.height)
+    };
+  }
+
+  function maskMatch(index) {
+    const m = state.matches[index];
+    if (!m) return;
+    addRegion(rectForMatch(m));
+    snapshot(); renderAll();
+    toast('已对该文本框打码');
+  }
+
+  function maskAllMatches() {
+    if (!state.matches.length) return;
+    const n = state.matches.length;
+    state.matches.forEach((m) => addRegion(rectForMatch(m)));
+    snapshot(); renderAll();
+    toast(`已批量打码 ${n} 处文字`);
+  }
+
+  function focusMatch(index) {
+    state.activeMatch = index;
+    const m = state.matches[index];
+    if (!m) return;
+    const v = dom.viewer;
+    const cx = (m.bbox.x0 + m.bbox.x1) / 2 * state.zoom;
+    const cy = (m.bbox.y0 + m.bbox.y1) / 2 * state.zoom;
+    v.scrollTo({ left: Math.max(0, cx - v.clientWidth / 2), top: Math.max(0, cy - v.clientHeight / 2), behavior: 'smooth' });
+    renderOcrUI(); render();
+  }
+
+  function highlightText(text, q) {
+    if (!q) return escapeHTML(text);
+    const i = text.toLowerCase().indexOf(q.toLowerCase());
+    if (i < 0) return escapeHTML(text);
+    return escapeHTML(text.slice(0, i)) + '<mark>' + escapeHTML(text.slice(i, i + q.length)) + '</mark>' + escapeHTML(text.slice(i + q.length));
+  }
+
+  function applySensitiveWord(word, mask) {
+    $('searchInput').value = word;
+    runSearch();
+    if (mask && state.matches.length) {
+      maskAllMatches();
+    } else if (!state.matches.length) {
+      toast(`当前页未识别到「${word}」`);
+    }
+  }
+
+  // ==================== 界面刷新 ====================
+  function renderDocList() {
+    const box = $('docList');
+    $('docCount').textContent = String(state.docs.length);
+    box.innerHTML = '';
+    if (!state.docs.length) {
+      box.innerHTML = '<div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-files"/></svg><p>尚未上传文档<br>可一次选择多个文件</p></div>';
+      return;
+    }
+    state.docs.forEach((d) => {
+      const item = document.createElement('div');
+      item.className = 'doc-item' + (d.id === state.activeDocId ? ' active' : '');
+      const regionCount = d.pages.reduce((sum, p) => sum + p.regions.length, 0);
+      item.innerHTML =
+        `<svg class="ico"><use href="#${d.type === 'pdf' ? 'i-pdf' : 'i-image'}"/></svg>` +
+        `<span class="doc-meta"><strong>${escapeHTML(d.name)}</strong>` +
+        `<small>${d.pages.length} 页 · ${regionCount} 处打码${d.id === state.activeDocId ? ' · 当前' : ''}</small></span>` +
+        `<button class="doc-close" title="关闭此文档"><svg class="ico ico-sm"><use href="#i-close"/></svg></button>`;
+      item.querySelector('.doc-meta').addEventListener('click', () => switchDoc(d.id));
+      item.querySelector('.doc-close').addEventListener('click', (e) => { e.stopPropagation(); closeDoc(d.id); });
+      box.appendChild(item);
+    });
+  }
+
+  function renderPageList() {
+    const box = $('pageList');
+    if (!state.doc) {
+      box.innerHTML = '<div class="empty-mini"><svg class="ico"><use href="#i-grid"/></svg><p>上传文件后<br>页面缩略图将显示在这里</p></div>';
+      $('pageCount').textContent = '0';
+      return;
+    }
+    box.innerHTML = '';
+    state.doc.pages.forEach((p, i) => {
+      const item = document.createElement('div');
+      item.className = 'page-item' + (i === state.currentPage ? ' active' : '');
+      const thumb = document.createElement('div');
+      thumb.className = 'page-thumb';
+      const c = document.createElement('canvas');
+      const s = Math.min(62 / p.width, 80 / p.height);
+      c.width = Math.max(1, Math.round(p.width * s));
+      c.height = Math.max(1, Math.round(p.height * s));
+      c.getContext('2d').drawImage(p.canvas, 0, 0, c.width, c.height);
+      thumb.appendChild(c);
+      const info = document.createElement('div');
+      info.className = 'page-info';
+      info.innerHTML = `<strong>第 ${i + 1} 页</strong><small>${p.width} × ${p.height}</small>` +
+        (p.regions.length ? `<span class="page-flag"><svg class="ico"><use href="#i-check"/></svg>${p.regions.length} 处打码</span>` : '');
+      item.append(thumb, info);
+      item.addEventListener('click', () => {
+        closeDrawers();
+        state.currentPage = i;
+        state.selectedRegionId = null;
+        state.matches = []; state.activeMatch = -1;
+        $('searchInput').value = '';
+        renderAll();
+      });
+      box.appendChild(item);
+    });
+    $('pageCount').textContent = String(state.doc.pages.length);
+  }
+
+  function renderOcrUI() {
+    const page = currentPage();
+    $('ocrBoxCount').textContent = page ? String(page.lines.length) : '0';
+    $('maskAllBtn').disabled = state.matches.length === 0;
+    const box = $('ocrLines');
+    if (!page || !page.lines.length) {
+      box.innerHTML = '<div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-scan"/></svg><p>点击工具栏「识别当前页文字」<br>开始 OCR 识别</p></div>';
+      return;
+    }
+    const q = $('searchInput').value.trim();
+    box.innerHTML = '';
+    page.lines.forEach((line, i) => {
+      const matchIndex = state.matches.findIndex((m) => m.lineIndex === i);
+      const matched = matchIndex >= 0;
+      const row = document.createElement('div');
+      row.className = 'ocr-line' + (matched ? ' match' : '');
+      row.innerHTML =
+        `<span class="ln-idx">${i + 1}</span>` +
+        `<span class="ln-text">${highlightText(line.text, q)}</span>` +
+        (matched ? `<button class="ln-mask" title="为该关键词打码">+</button>` : '');
+      if (matched) {
+        row.querySelector('.ln-mask').addEventListener('click', (e) => {
+          e.stopPropagation();
+          maskMatch(matchIndex);
+        });
+      }
+      row.addEventListener('click', () => {
+        if (matched) focusMatch(matchIndex);
+        else toast('该行未匹配关键词，无法打码');
+      });
+      box.appendChild(row);
+    });
+  }
+
+  function renderRegionList() {
+    const page = currentPage();
+    const box = $('regionList');
+    $('clearRegionsBtn').disabled = !page || !page.regions.length;
+    if (!page || !page.regions.length) {
+      box.innerHTML = '<div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-draw"/></svg><p>暂无打码区域<br>在画布上拖拽框选即可添加</p></div>';
+      return;
+    }
+    box.innerHTML = '';
+    page.regions.forEach((r, i) => {
+      const item = document.createElement('div');
+      item.className = 'region-item' + (r.id === state.selectedRegionId ? ' active' : '');
+      item.dataset.type = r.type;
+      item.innerHTML =
+        `<span class="region-dot"><svg class="ico"><use href="#${TYPE_ICON[r.type]}"/></svg></span>` +
+        `<span class="region-meta"><strong>${i + 1}. ${TYPE_LABEL[r.type]}</strong><small>${r.w} × ${r.h} · 强度 ${r.intensity}</small></span>` +
+        `<button class="region-del" title="删除区域"><svg class="ico ico-sm"><use href="#i-trash"/></svg></button>`;
+      item.addEventListener('click', () => { state.selectedRegionId = r.id; render(); renderRegionList(); });
+      item.querySelector('.region-del').addEventListener('click', (e) => { e.stopPropagation(); removeRegion(r.id); });
+      box.appendChild(item);
+    });
+  }
+
+  function renderWordList() {
+    const box = $('wordList');
+    box.innerHTML = '';
+    state.sensitiveWords.forEach((w) => {
+      const chip = document.createElement('button');
+      chip.className = 'word-chip';
+      chip.innerHTML = `<span>${escapeHTML(w)}</span><span class="x" title="移除">×</span>`;
+      chip.addEventListener('click', () => { closeDrawers(); applySensitiveWord(w, true); });
+      chip.querySelector('.x').addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.sensitiveWords = state.sensitiveWords.filter((x) => x !== w);
+        renderWordList();
+      });
+      box.appendChild(chip);
+    });
+    $('wordCount').textContent = String(state.sensitiveWords.length);
+  }
+
+  function updateSearchUI() {
+    const q = $('searchInput').value.trim();
+    $('searchCount').textContent = q ? `${state.matches.length} 处` : '';
+    $('searchClear').hidden = !q;
+    $('maskAllBtn').disabled = state.matches.length === 0;
+  }
+
+  function updateStatus() {
+    const page = currentPage();
+    $('statusFile').textContent = state.doc ? state.doc.name : '未打开文件';
+    $('statusPage').textContent = state.doc
+      ? `文档 ${state.docs.findIndex((d) => d.id === state.activeDocId) + 1}/${state.docs.length} · 第 ${state.currentPage + 1}/${state.doc.pages.length} 页`
+      : '—';
+    $('statusSize').textContent = page ? `${page.width} × ${page.height} px` : '—';
+    $('statusRegion').textContent = `${page ? page.regions.length : 0} 个打码区域`;
+    $('statusOcr').textContent = page ? (page.ocrDone ? `OCR ${page.lines.length} 框` : 'OCR 未运行') : 'OCR 未运行';
+    $('fileMeta').textContent = state.doc ? (state.doc.type === 'pdf' ? `${state.doc.pages.length} 页 PDF` : '图片') : '—';
+    $('filePillIcon').setAttribute('href', state.doc && state.doc.type === 'pdf' ? '#i-pdf' : '#i-image');
+    $('fileName').textContent = state.doc ? state.doc.name : '未选择文件';
+  }
+
+  function updateToolbar() {
+    const has = !!state.doc;
+    $('filePill').hidden = !has;
+    $('ocrBtn').disabled = !has || state.ocrBusy;
+    $('searchInput').disabled = !has;
+    $('exportBtn').disabled = !has;
+  }
+
+  function renderAll() {
+    render(); renderDocList(); renderPageList(); renderOcrUI(); renderRegionList();
+    updateStatus(); updateToolbar(); updateHistoryButtons(); updateSearchUI();
+  }
+
+  // ==================== 导出 ====================
+  function maskedCanvas(page) {
+    const c = document.createElement('canvas');
+    c.width = page.width; c.height = page.height;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(page.canvas, 0, 0);
+    applyMasks(ctx, page);
+    return c;
+  }
+
+  async function exportFile() {
+    if (!state.doc) return;
+    const base = state.doc.name.replace(/\.[^.]+$/, '') + '_已打码';
+    try {
+      if (state.doc.type === 'pdf') {
+        if (!window.jspdf) { toast('PDF 导出组件未加载，请检查网络'); return; }
+        toast('正在生成 PDF…');
+        await new Promise((r) => setTimeout(r, 30));
+        const { jsPDF } = jspdf;
+        const first = state.doc.pages[0];
+        const pdf = new jsPDF({
+          orientation: first.width >= first.height ? 'landscape' : 'portrait',
+          unit: 'px', format: [first.width, first.height], compress: true
+        });
+        state.doc.pages.forEach((page, i) => {
+          if (i > 0) pdf.addPage([page.width, page.height], page.width >= page.height ? 'landscape' : 'portrait');
+          const c = maskedCanvas(page);
+          pdf.addImage(c.toDataURL('image/jpeg', 0.92), 'JPEG', 0, 0, page.width, page.height, undefined, 'FAST');
+        });
+        pdf.save(base + '.pdf');
+      } else {
+        const c = maskedCanvas(state.doc.pages[0]);
+        download(c.toDataURL('image/png'), base + '.png');
+      }
+      toast('成品已导出');
+    } catch (e) {
+      console.error(e);
+      toast('导出失败：' + (e.message || '未知错误'));
+    }
+  }
+
+  // ==================== 多端抽屉 ====================
+  function closeDrawers() {
+    $('sidebarLeft').classList.remove('open');
+    $('sidebarRight').classList.remove('open');
+    $('drawerBackdrop').classList.remove('show');
+  }
+  function toggleDrawer(side) {
+    const el = side === 'left' ? $('sidebarLeft') : $('sidebarRight');
+    const other = side === 'left' ? $('sidebarRight') : $('sidebarLeft');
+    other.classList.remove('open');
+    const willOpen = !el.classList.contains('open');
+    el.classList.toggle('open', willOpen);
+    $('drawerBackdrop').classList.toggle('show', willOpen);
+  }
+
+  // ==================== 事件绑定 ====================
+  function bindEvents() {
+    // 移动端抽屉
+    $('mobileLeftBtn').addEventListener('click', () => toggleDrawer('left'));
+    $('mobileRightBtn').addEventListener('click', () => toggleDrawer('right'));
+    $('drawerBackdrop').addEventListener('click', closeDrawers);
+
+    // 文件
+    $('uploadBtn').addEventListener('click', () => dom.fileInput.click());
+    $('dropzoneBtn').addEventListener('click', (e) => { e.stopPropagation(); dom.fileInput.click(); });
+    dom.dropzone.addEventListener('click', () => dom.fileInput.click());
+    dom.fileInput.addEventListener('change', (e) => {
+      if (e.target.files.length) loadFiles(e.target.files);
+      e.target.value = '';
+    });
+    ['dragenter', 'dragover'].forEach((t) => dom.viewer.addEventListener(t, (e) => {
+      e.preventDefault(); dom.dropzone.classList.add('dragover');
+    }));
+    ['dragleave', 'drop'].forEach((t) => dom.viewer.addEventListener(t, (e) => {
+      e.preventDefault(); dom.dropzone.classList.remove('dragover');
+    }));
+    dom.viewer.addEventListener('drop', (e) => {
+      if (e.dataTransfer.files.length) loadFiles(e.dataTransfer.files);
+    });
+
+    // 画布交互
+    dom.stack.addEventListener('pointerdown', onPointerDown);
+    dom.stack.addEventListener('pointermove', onPointerMove);
+    dom.stack.addEventListener('pointerup', onPointerUp);
+    dom.stack.addEventListener('pointercancel', onPointerUp);
+    dom.stack.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      setZoom(state.zoom + (e.deltaY < 0 ? 0.1 : -0.1));
+    }, { passive: false });
+
+    // 对比分割线
+    let cmpDrag = false;
+    const moveCompare = (e) => {
+      if (!cmpDrag) return;
+      const r = dom.stack.getBoundingClientRect();
+      state.comparePos = clamp((e.clientX - r.left) / r.width * 100, 0, 100);
+      dom.compareLine.style.left = state.comparePos + '%';
+      dom.before.style.clipPath = `inset(0 ${100 - state.comparePos}% 0 0)`;
+    };
+    dom.compareLine.addEventListener('pointerdown', (e) => {
+      e.stopPropagation(); cmpDrag = true;
+      dom.compareLine.setPointerCapture(e.pointerId);
+    });
+    dom.compareLine.addEventListener('pointermove', moveCompare);
+    dom.compareLine.addEventListener('pointerup', () => { cmpDrag = false; });
+
+    // 工具栏
+    document.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => {
+      state.tool = b.dataset.tool;
+      document.querySelectorAll('[data-tool]').forEach((x) => x.classList.toggle('active', x === b));
+      dom.stack.classList.toggle('tool-select', state.tool === 'select');
+      dom.stack.classList.toggle('tool-pan', state.tool === 'pan');
+      render();
+    }));
+    $('zoomOutBtn').addEventListener('click', () => setZoom(state.zoom - 0.1));
+    $('zoomInBtn').addEventListener('click', () => setZoom(state.zoom + 0.1));
+    $('zoomValue').addEventListener('click', () => setZoom(1));
+    $('zoomFitBtn').addEventListener('click', fitZoom);
+    $('ocrBtn').addEventListener('click', runOcr);
+    $('exportBtn').addEventListener('click', exportFile);
+    $('undoBtn').addEventListener('click', undo);
+    $('redoBtn').addEventListener('click', redo);
+
+    document.querySelectorAll('#viewSegment button').forEach((b) => b.addEventListener('click', () => {
+      state.view = b.dataset.view;
+      document.querySelectorAll('#viewSegment button').forEach((x) => x.classList.toggle('active', x === b));
+      render();
+    }));
+
+    // 搜索
+    let searchTimer;
+    $('searchInput').addEventListener('input', () => {
+      updateSearchUI();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(runSearch, 180);
+    });
+    $('searchInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        clearTimeout(searchTimer);
+        runSearch();
+        if (state.matches.length) focusMatch(0);
+      }
+    });
+    $('searchClear').addEventListener('click', () => {
+      $('searchInput').value = ''; runSearch(); $('searchInput').focus();
+    });
+    $('maskAllBtn').addEventListener('click', maskAllMatches);
+
+    // 右侧设置
+    document.querySelectorAll('#typeSegment button').forEach((b) => b.addEventListener('click', () => {
+      state.maskType = b.dataset.type;
+      document.querySelectorAll('#typeSegment button').forEach((x) => x.classList.toggle('active', x === b));
+      $('colorField').hidden = state.maskType !== 'solid';
+      $('intensityField').hidden = state.maskType === 'solid';
+    }));
+    $('intensityRange').addEventListener('input', (e) => {
+      state.intensity = Number(e.target.value);
+      $('intensityValue').textContent = String(state.intensity);
+      setRangeFill(e.target);
+    });
+    $('colorInput').addEventListener('input', (e) => {
+      state.solidColor = e.target.value;
+      $('colorHex').textContent = e.target.value.toUpperCase();
+    });
+    document.querySelectorAll('#colorPresets i').forEach((i) => i.addEventListener('click', () => {
+      state.solidColor = i.dataset.color;
+      $('colorInput').value = state.solidColor;
+      $('colorHex').textContent = state.solidColor.toUpperCase();
+    }));
+    $('langSelect').addEventListener('change', (e) => { state.ocrLang = e.target.value; });
+    $('highlightToggle').addEventListener('change', (e) => { state.showOcr = e.target.checked; render(); });
+    $('clearRegionsBtn').addEventListener('click', clearRegions);
+
+    // 敏感词
+    const addWord = () => {
+      const v = $('wordInput').value.trim();
+      if (!v) return;
+      if (state.sensitiveWords.includes(v)) { toast('该敏感词已存在'); return; }
+      state.sensitiveWords.push(v);
+      $('wordInput').value = '';
+      renderWordList();
+      toast('已添加敏感词');
+    };
+    $('wordAddBtn').addEventListener('click', addWord);
+    $('wordInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') addWord(); });
+
+    // 快捷键
+    document.addEventListener('keydown', (e) => {
+      const inField = /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault(); e.shiftKey ? redo() : undo(); return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); dom.fileInput.click(); return; }
+      if (inField) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (state.selectedRegionId) { e.preventDefault(); removeRegion(state.selectedRegionId); }
+      }
+      if (e.key === 'Escape') { state.selectedRegionId = null; render(); renderRegionList(); }
+    });
+
+    window.addEventListener('resize', () => {
+      if (window.innerWidth > 1060) closeDrawers();
+      if (state.doc) render();
+    });
+  }
+
+  // ==================== 初始化 ====================
+  function init() {
+    if (window.pdfjsLib) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('vendor/pdf.worker.min.js', location.href).href;
+    }
+    setRangeFill($('intensityRange'));
+    renderWordList();
+    renderDocList();
+    renderOcrUI();
+    renderRegionList();
+    updateToolbar();
+    updateHistoryButtons();
+    bindEvents();
+  }
+
+  init();
+})();
