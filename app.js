@@ -741,8 +741,8 @@
       const job = Tesseract.recognize(page.canvas, state.ocrLang, {
         workerPath: asset('vendor/tesseract-worker.min.js'),
         workerBlobURL: false,
-        corePath: asset('vendor/core'),
-        langPath: asset('vendor/lang'),
+        // 核心与语言模型走 jsDelivr 官方 npm 包：GitHub Pages 在国内传大文件极慢（约 36KB/s），
+        // 而 CDN 走已缓存包，1-2 秒即可完成。不指定 corePath/langPath 即使用 Tesseract 内置 CDN 路径。
         logger: (m) => {
           const pct = Math.round((m.progress || 0) * 100);
           $('ocrStatus').textContent = statusText(m.status) + (m.status === 'recognizing text' || m.status === 'loading language traineddata' ? ' ' + pct + '%' : '');
