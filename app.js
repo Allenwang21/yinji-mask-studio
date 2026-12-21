@@ -57,7 +57,11 @@
     ocrBusy: false,
     // 空格键临时平移：按住时切换为 pan，松开恢复原工具
     spaceHeld: false,
-    spacePrevTool: null
+    spacePrevTool: null,
+    // PDF 文字编辑
+    textSelectedId: null,
+    textAdding: false,
+    textStyle: null
   };
 
   Object.defineProperties(state, {
@@ -118,7 +122,8 @@
   function makePage(canvas) {
     return {
       canvas, width: canvas.width, height: canvas.height,
-      regions: [], ocr: [], lines: [], ocrDone: false
+      regions: [], ocr: [], lines: [], ocrDone: false,
+      textItems: [], textEdits: []
     };
   }
 
@@ -139,7 +144,12 @@
       ctx.fillStyle = '#fff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       await page.render({ canvasContext: ctx, viewport: vp }).promise;
-      pages.push(makePage(canvas));
+      const p = makePage(canvas);
+      if (window.PdfTextTools) {
+        try { p.textItems = await PdfTextTools.extractPageText(page, SCALE); }
+        catch (e) { console.warn('PDF 文字层解析失败：', e); }
+      }
+      pages.push(p);
     }
     return pages;
   }
@@ -259,7 +269,7 @@
   function snapshot(doc) {
     const d = doc || state.doc;
     if (!d) return;
-    const snap = JSON.stringify(d.pages.map((p) => p.regions));
+    const snap = JSON.stringify(d.pages.map((p) => ({ regions: p.regions, textEdits: p.textEdits || [] })));
     d.history = d.history.slice(0, d.historyIndex + 1);
     d.history.push(snap);
     if (d.history.length > 120) d.history.shift();
@@ -271,10 +281,14 @@
     const d = state.doc;
     if (!d || index < 0 || index >= d.history.length) return;
     const data = JSON.parse(d.history[index]);
-    d.pages.forEach((p, i) => { p.regions = data[i] || []; });
+    d.pages.forEach((p, i) => {
+      const entry = Array.isArray(data[i]) ? { regions: data[i], textEdits: [] } : (data[i] || { regions: [], textEdits: [] });
+      p.regions = entry.regions || [];
+      p.textEdits = entry.textEdits || [];
+    });
     d.historyIndex = index;
     if (!currentPage().regions.some((r) => r.id === state.selectedRegionId)) state.selectedRegionId = null;
-    render(); renderRegionList(); updateHistoryButtons(); updateStatus();
+    render(); renderRegionList(); renderTextEditUI(); updateHistoryButtons(); updateStatus();
   }
 
   function undo() { if (state.historyIndex > 0) restoreHistory(state.historyIndex - 1); }
@@ -409,6 +423,23 @@
       strokeRect(ctx, r.x, r.y, r.w, r.h, lw * 1.8);
       ctx.restore();
     }
+
+    // PDF 文字编辑：显示可编辑文字框与当前选中项
+    if (state.tool === 'text' && page.textItems && page.textItems.length) {
+      const deleted = new Set((page.textEdits || []).filter((e) => e.op === 'delete').map((e) => e.itemId));
+      ctx.save();
+      page.textItems.forEach((t) => {
+        if (deleted.has(t.id)) return;
+        const sel = t.id === state.textSelectedId;
+        ctx.strokeStyle = sel ? 'rgba(22,169,122,.95)' : 'rgba(90,91,229,.45)';
+        ctx.fillStyle = sel ? 'rgba(22,169,122,.13)' : 'rgba(90,91,229,.04)';
+        ctx.setLineDash(sel ? [] : [4 / state.zoom, 3 / state.zoom]);
+        ctx.fillRect(t.x - 1, t.y - 1, t.width + 2, t.height + 2);
+        ctx.lineWidth = lw * (sel ? 2 : 1);
+        ctx.strokeRect(t.x - 1, t.y - 1, t.width + 2, t.height + 2);
+      });
+      ctx.restore();
+    }
   }
 
   function render() {
@@ -427,7 +458,7 @@
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, page.width, page.height);
     ctx.drawImage(page.canvas, 0, 0);
-    if (state.view !== 'before') applyMasks(ctx, page);
+    if (state.view !== 'before') { applyTextEdits(ctx, page); applyMasks(ctx, page); }
     drawOverlays(ctx, page);
 
     if (state.view === 'compare') {
@@ -493,11 +524,23 @@
 
   // ==================== 工具切换 ====================
   function applyTool(tool) {
+    if (tool === 'text' && (!state.doc || state.doc.type !== 'pdf')) {
+      toast('文字编辑仅适用于 PDF 文档');
+      return;
+    }
+    if (state.tool === 'text' && tool !== 'text') {
+      closeInlineText(false);
+      state.textAdding = false;
+      state.textSelectedId = null;
+    }
     state.tool = tool;
     document.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool));
     dom.stack.classList.toggle('tool-select', tool === 'select');
     dom.stack.classList.toggle('tool-pan', tool === 'pan');
+    $('textEditPanel').hidden = tool !== 'text';
+    renderTextEditUI();
     render();
+    if (tool === 'text') setTimeout(() => $('textEditPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
   }
 
   // 空格键临时平移：按住切到 pan，松开恢复原工具
@@ -607,6 +650,7 @@
     }
 
     const p = pointFromEvent(e);
+    if (state.tool === 'text') { onTextPointerDown(e, p); return; }
     const page = currentPage();
     const hit = hitTest(p);
 
@@ -875,26 +919,39 @@
   }
 
   // ---- 开源引擎：Tesseract.js（Apache-2.0，作为兜底）----------
-  function runTesseractOcr(page) {
+  // 优先使用站点自带的 core/lang 本地资源（离线可用、换设备不依赖外部 CDN）；
+  // 若本地资源被服务器策略拦截，再回退到官方 jsDelivr 镜像。
+  async function runTesseractOcr(page) {
     if (!window.Tesseract) throw new Error('Tesseract.js 组件未加载，请检查网络后刷新');
     const asset = (p) => new URL(p, location.href).href;
-    const timeout = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('识别超时，请刷新页面后重试')), 120000));
-    const job = Tesseract.recognize(page.canvas, state.ocrLang, {
+    const logger = (m) => {
+      const pct = Math.round((m.progress || 0) * 100);
+      setOcrProgress(statusText(m.status) +
+        (m.status === 'recognizing text' || m.status === 'loading language traineddata' ? ' ' + pct + '%' : ''), pct);
+    };
+    const baseOpts = {
       workerPath: asset('vendor/tesseract-worker.min.js'),
-      workerBlobURL: false,
-      // 核心与语言模型走 jsDelivr 官方 npm 包，避免 GitHub Pages 大文件传输过慢
-      logger: (m) => {
-        const pct = Math.round((m.progress || 0) * 100);
-        setOcrProgress(statusText(m.status) +
-          (m.status === 'recognizing text' || m.status === 'loading language traineddata' ? ' ' + pct + '%' : ''), pct);
-      }
-    }).then(({ data }) => (data.words || []).map((w) => ({
+      workerBlobURL: false, logger
+    };
+    const toWords = ({ data }) => (data.words || []).map((w) => ({
       text: w.text,
       bbox: { x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 },
       conf: (w.confidence || 0) / 100
-    })));
-    return Promise.race([job, timeout]);
+    }));
+    const runs = [
+      { ...baseOpts, corePath: asset('vendor/core'), langPath: asset('vendor/lang'), gzip: true, cacheMethod: 'none' },
+      { ...baseOpts } // 默认走官方 CDN
+    ];
+    let lastErr = null;
+    for (const opts of runs) {
+      try {
+        return await Promise.race([
+          Tesseract.recognize(page.canvas, state.ocrLang, opts).then(toWords),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('识别超时')), 120000))
+        ]);
+      } catch (e) { lastErr = e; setOcrProgress('正在尝试备用识别资源', 8); }
+    }
+    throw lastErr || new Error('备用开源引擎加载失败');
   }
 
   function applyOcrWords(page, words) {
@@ -1420,10 +1477,12 @@
     $('ocrBtn').disabled = !has || state.ocrBusy;
     $('searchInput').disabled = !has;
     $('exportBtn').disabled = !has;
+    $('pdfEditBtn').disabled = !has || state.doc.type !== 'pdf';
+    $('textToolBtn').disabled = !has || state.doc.type !== 'pdf';
   }
 
   function renderAll() {
-    render(); renderDocList(); renderPageList(); renderOcrUI(); renderRegionList(); renderPatternUI();
+    render(); renderDocList(); renderPageList(); renderOcrUI(); renderRegionList(); renderPatternUI(); renderTextEditUI();
     updateStatus(); updateToolbar(); updateHistoryButtons(); updateSearchUI();
   }
 
@@ -1434,6 +1493,7 @@
     const ctx = c.getContext('2d');
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
     ctx.drawImage(page.canvas, 0, 0);
+    applyTextEdits(ctx, page);
     applyMasks(ctx, page);
     return c;
   }
@@ -1645,6 +1705,301 @@
     const url = URL.createObjectURL(new Blob([t], { type: 'text/plain;charset=utf-8' }));
     download(url, '校对后文本.txt');
     setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  // ==================== PDF 文字编辑 ====================
+  const FONT_FAMILIES = {
+    sans: '"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",Helvetica,Arial,sans-serif',
+    serif: '"Songti SC","SimSun","Noto Serif CJK SC",Georgia,"Times New Roman",serif',
+    mono: '"SFMono-Regular",Menlo,Consolas,"Courier New",monospace'
+  };
+  function fontKeyOf(family) {
+    const f = String(family || '').toLowerCase();
+    if (/mono|courier|consolas|menlo/.test(f)) return 'mono';
+    if (/sans-serif|pingfang|yahei|heiti|helvetica|arial/.test(f)) return 'sans';
+    if (/song|serif|times|georgia|ming|simsun/.test(f)) return 'serif';
+    return 'sans';
+  }
+  function styleOfItem(t) {
+    return {
+      fontSize: t.fontSize, fontFamily: t.fontFamily, fontKey: fontKeyOf(t.fontFamily),
+      fontWeight: t.fontWeight || '400', fontStyle: t.fontStyle || 'normal', color: t.color || '#000000'
+    };
+  }
+  function fontCss(st) {
+    return `${st.fontStyle || 'normal'} ${st.fontWeight || '400'} ${st.fontSize}px ${FONT_FAMILIES[st.fontKey] || st.fontFamily || FONT_FAMILIES.sans}`;
+  }
+  // 从文字框四周采样背景色（中位数抗噪），用于无痕擦除原文字
+  function sampleBg(page, x, y, w, h) {
+    const ctx = page.canvas.getContext('2d');
+    const pad = 7, vals = [];
+    for (let i = 0; i <= 4; i++) {
+      const fx = x - pad + (w + pad * 2) * i / 4;
+      [[fx, y - pad - 2], [fx, y + h + pad + 2]].forEach(([px, py]) => {
+        const cx = clamp(Math.round(px), 0, page.width - 1), cy = clamp(Math.round(py), 0, page.height - 1);
+        vals.push(ctx.getImageData(cx, cy, 1, 1).data);
+      });
+    }
+    for (let i = 0; i <= 2; i++) {
+      const fy = y - pad + (h + pad * 2) * i / 2;
+      [[x - pad - 2, fy], [x + w + pad + 2, fy]].forEach(([px, py]) => {
+        const cx = clamp(Math.round(px), 0, page.width - 1), cy = clamp(Math.round(py), 0, page.height - 1);
+        vals.push(ctx.getImageData(cx, cy, 1, 1).data);
+      });
+    }
+    const med = (k) => vals.map((v) => v[k]).sort((a, b) => a - b)[Math.floor(vals.length / 2)];
+    return `rgb(${med(0)},${med(1)},${med(2)})`;
+  }
+
+  function applyTextEdits(ctx, page) {
+    const edits = page.textEdits || [];
+    if (!edits.length) return;
+    const items = new Map((page.textItems || []).map((t) => [t.id, t]));
+    // 先擦除被删除/替换的原文字，保持背景（白底/色块）与排版不变
+    edits.forEach((e) => {
+      if (e.op !== 'delete' && e.op !== 'replace') return;
+      const t = items.get(e.itemId);
+      if (!t) return;
+      ctx.save();
+      ctx.fillStyle = sampleBg(page, t.x, t.y, t.width, t.height);
+      ctx.fillRect(t.x - 2.5, t.y - 2.5, t.width + 5, t.height + 5);
+      ctx.restore();
+    });
+    // 再按原基线、字号、字体、颜色绘制新文字
+    edits.forEach((e) => {
+      if (e.op !== 'add' && e.op !== 'replace') return;
+      const t = e.op === 'replace' ? items.get(e.itemId) : null;
+      if (e.op === 'replace' && !t) return;
+      const x = e.op === 'add' ? e.x : t.x;
+      const y = e.op === 'add' ? e.y : t.y;
+      const st = e.style || (t ? styleOfItem(t) : { fontSize: 24, fontKey: 'sans', fontWeight: '400', fontStyle: 'normal', color: '#000000' });
+      ctx.save();
+      ctx.fillStyle = st.color;
+      ctx.font = fontCss(st);
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(e.text, x, y + st.fontSize * 0.88);
+      ctx.restore();
+    });
+  }
+
+  function nearestTextStyle(page, x, y) {
+    let best = null, dist = Infinity;
+    (page.textItems || []).forEach((t) => {
+      const cx = t.x + t.width / 2, cy = t.y + t.height / 2;
+      const d = Math.hypot(cx - x, cy - y);
+      if (d < dist) { dist = d; best = t; }
+    });
+    return best ? styleOfItem(best) : { fontSize: 24, fontKey: 'sans', fontWeight: '400', fontStyle: 'normal', color: '#000000' };
+  }
+
+  function findTextItem(p) {
+    const page = currentPage();
+    if (!page || !page.textItems) return null;
+    const deleted = new Set((page.textEdits || []).filter((e) => e.op === 'delete').map((e) => e.itemId));
+    const pad = 4 / state.zoom;
+    for (let i = page.textItems.length - 1; i >= 0; i--) {
+      const t = page.textItems[i];
+      if (deleted.has(t.id)) continue;
+      if (p.x >= t.x - pad && p.x <= t.x + t.width + pad && p.y >= t.y - pad && p.y <= t.y + t.height + pad) return t;
+    }
+    return null;
+  }
+
+  function selectTextItem(id) {
+    state.textSelectedId = id;
+    state.textAdding = false;
+    closeInlineText(false);
+    renderTextEditUI();
+    render();
+  }
+
+  // 画布上的内联编辑框：字体/字号/颜色与原文字保持一致
+  let inlineCommit = null;
+  function openInlineText(x, y, w, h, text, st, commit) {
+    const el = $('inlineTextEditor');
+    inlineCommit = commit;
+    el.value = text;
+    el.hidden = false;
+    el.style.left = (x * state.zoom) + 'px';
+    el.style.top = (y * state.zoom) + 'px';
+    el.style.width = Math.max(90, w * state.zoom + 28) + 'px';
+    el.style.height = Math.max(h * state.zoom + 8, st.fontSize * state.zoom * 1.4) + 'px';
+    el.style.fontFamily = FONT_FAMILIES[st.fontKey] || st.fontFamily || FONT_FAMILIES.sans;
+    el.style.fontSize = (st.fontSize * state.zoom) + 'px';
+    el.style.fontWeight = st.fontWeight || '400';
+    el.style.fontStyle = st.fontStyle || 'normal';
+    el.style.color = st.color || '#000000';
+    el.focus(); el.select();
+  }
+  function closeInlineText(commit) {
+    const el = $('inlineTextEditor');
+    if (el.hidden) return;
+    const val = el.value;
+    const fn = inlineCommit;
+    el.hidden = true; inlineCommit = null;
+    if (commit && fn) fn(val);
+  }
+
+  function onTextPointerDown(e, p) {
+    closeInlineText(true);
+    const page = currentPage();
+    if (!page) return;
+    if (state.textAdding) {
+      state.textAdding = false;
+      const st = nearestTextStyle(page, p.x, p.y);
+      const edit = { id: uid(), op: 'add', x: Math.round(p.x), y: Math.round(p.y), text: '新文字', style: st };
+      page.textEdits.push(edit);
+      state.textSelectedId = edit.id;
+      snapshot(); renderTextEditUI(); render();
+      openInlineText(edit.x, edit.y, Math.max(60, st.fontSize * 4), st.fontSize * 1.2, edit.text, st, (val) => {
+        edit.text = val.trim() || '新文字';
+        snapshot(); renderTextEditUI(); render();
+      });
+      return;
+    }
+    const t = findTextItem(p);
+    if (t) {
+      selectTextItem(t.id);
+      // 双击直接内联编辑
+      if (e.detail >= 2) startInlineEdit(t.id);
+    } else {
+      selectTextItem(null);
+    }
+  }
+
+  function startInlineEdit(id) {
+    const page = currentPage();
+    if (!page) return;
+    const t = (page.textItems || []).find((x) => x.id === id);
+    const edit = (page.textEdits || []).find((x) => x.id === id);
+    if (t) {
+      const st = styleOfItem(t);
+      openInlineText(t.x, t.y, t.width, t.height, edit && edit.op === 'replace' ? edit.text : t.text, st, (val) => {
+        applyTextChange(id, val, st);
+      });
+    } else if (edit && edit.op === 'add') {
+      openInlineText(edit.x, edit.y, Math.max(60, edit.style.fontSize * 4), edit.style.fontSize * 1.2, edit.text, edit.style, (val) => {
+        edit.text = val.trim() || '新文字';
+        snapshot(); renderTextEditUI(); render();
+      });
+    }
+  }
+
+  function applyTextChange(id, text, style) {
+    const page = currentPage();
+    if (!page) return;
+    const items = new Map((page.textItems || []).map((t) => [t.id, t]));
+    const existing = (page.textEdits || []).find((e) => e.id === id || e.itemId === id);
+    if (items.has(id)) {
+      // 若内容与样式都与原文字一致，则移除该编辑记录
+      const t = items.get(id);
+      const same = text === t.text && style.fontSize === t.fontSize && style.fontKey === fontKeyOf(t.fontFamily) &&
+        style.fontWeight === t.fontWeight && style.fontStyle === t.fontStyle && style.color === t.color;
+      if (same) {
+        if (existing) page.textEdits = page.textEdits.filter((e) => e !== existing);
+      } else if (existing) {
+        existing.op = 'replace'; existing.text = text; existing.style = style;
+      } else {
+        page.textEdits.push({ id: uid(), op: 'replace', itemId: id, text, style });
+      }
+    } else if (existing && existing.op === 'add') {
+      existing.text = text; existing.style = style;
+    }
+    snapshot(); renderTextEditUI(); render();
+  }
+
+  function deleteTextById(id) {
+    const page = currentPage();
+    if (!page) return;
+    const items = new Map((page.textItems || []).map((t) => [t.id, t]));
+    const existing = (page.textEdits || []).find((e) => e.id === id || e.itemId === id);
+    if (items.has(id)) {
+      if (existing) existing.op = 'delete';
+      else page.textEdits.push({ id: uid(), op: 'delete', itemId: id });
+    } else if (existing) {
+      page.textEdits = page.textEdits.filter((e) => e !== existing);
+    }
+    state.textSelectedId = null;
+    closeInlineText(false);
+    snapshot(); renderTextEditUI(); render();
+    toast('已删除文字（可在打码区域旁撤销）');
+  }
+
+  function currentEditText() {
+    const page = currentPage();
+    if (!page || !state.textSelectedId) return null;
+    const t = (page.textItems || []).find((x) => x.id === state.textSelectedId);
+    const e = (page.textEdits || []).find((x) => x.id === state.textSelectedId || x.itemId === state.textSelectedId);
+    if (t) return { item: t, edit: e, text: e && e.op === 'replace' ? e.text : t.text, style: e && e.style ? e.style : styleOfItem(t) };
+    if (e && e.op === 'add') return { item: null, edit: e, text: e.text, style: e.style };
+    return null;
+  }
+
+  function syncTextForm() {
+    const cur = currentEditText();
+    const form = $('textEditForm');
+    $('textDeleteBtn').disabled = !cur;
+    if (!cur) { form.hidden = true; return; }
+    form.hidden = false;
+    $('textEditText').value = cur.text;
+    $('textEditSize').value = cur.style.fontSize;
+    $('textEditColor').value = /^#[0-9a-f]{6}$/i.test(cur.style.color) ? cur.style.color : '#000000';
+    $('textEditFont').value = cur.style.fontKey || 'sans';
+    $('textEditBold').classList.toggle('active', cur.style.fontWeight === '700' || cur.style.fontWeight === 'bold');
+    $('textEditItalic').classList.toggle('active', cur.style.fontStyle === 'italic');
+    $('textEditStyleInfo').textContent = `${Math.round(cur.style.fontSize)}px · ${cur.style.color.toUpperCase()}`;
+  }
+
+  function readTextForm() {
+    const cur = currentEditText();
+    if (!cur) return null;
+    return {
+      text: $('textEditText').value,
+      style: {
+        fontSize: clamp(Number($('textEditSize').value) || cur.style.fontSize, 4, 240),
+        fontKey: $('textEditFont').value,
+        fontFamily: FONT_FAMILIES[$('textEditFont').value],
+        fontWeight: $('textEditBold').classList.contains('active') ? '700' : '400',
+        fontStyle: $('textEditItalic').classList.contains('active') ? 'italic' : 'normal',
+        color: $('textEditColor').value
+      }
+    };
+  }
+
+  function renderTextEditUI() {
+    const page = currentPage();
+    const isPdf = state.doc && state.doc.type === 'pdf';
+    $('pdfEditBtn').disabled = !isPdf;
+    $('textToolBtn').disabled = !isPdf;
+    $('textEditPanel').hidden = state.tool !== 'text';
+    if (!isPdf) return;
+    $('textAddBtn').classList.toggle('active', state.textAdding);
+    $('textAddBtn').textContent = state.textAdding ? '点击页面插入文字…' : '新增文字';
+    syncTextForm();
+    const box = $('textEditList');
+    const edits = page.textEdits || [];
+    if (!edits.length) {
+      box.innerHTML = `<div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-text"/></svg><p>识别到 ${(page.textItems || []).length} 个文字片段<br>点击文字即可修改或删除</p></div>`;
+      return;
+    }
+    box.innerHTML = '';
+    edits.forEach((e) => {
+      const row = document.createElement('div');
+      row.className = 'text-edit-item';
+      const tag = e.op === 'delete' ? '删除' : e.op === 'add' ? '新增' : '修改';
+      row.innerHTML = `<span class="te-tag ${e.op === 'delete' ? 'del' : e.op === 'add' ? 'add' : ''}">${tag}</span>` +
+        `<span class="te-text">${escapeHTML(e.op === 'delete' ? ((page.textItems || []).find((t) => t.id === e.itemId) || {}).text || '' : e.text)}</span>` +
+        `<button class="te-del" title="撤销该条编辑">×</button>`;
+      row.addEventListener('click', (ev) => {
+        if (ev.target.classList.contains('te-del')) {
+          page.textEdits = page.textEdits.filter((x) => x !== e);
+          if (state.textSelectedId === e.id || state.textSelectedId === e.itemId) state.textSelectedId = null;
+          snapshot(); renderTextEditUI(); render(); return;
+        }
+        selectTextItem(e.op === 'add' ? e.id : e.itemId);
+      });
+      box.appendChild(row);
+    });
   }
 
   // ==================== 事件绑定 ====================
@@ -1879,6 +2234,44 @@
       }, 250);
     });
 
+    // PDF 文字编辑
+    $('pdfEditBtn').addEventListener('click', () => applyTool('text'));
+    $('textAddBtn').addEventListener('click', () => {
+      if (state.tool !== 'text') applyTool('text');
+      state.textAdding = !state.textAdding;
+      closeInlineText(false);
+      renderTextEditUI();
+      if (state.textAdding) toast('在 PDF 页面上点击要插入文字的位置');
+    });
+    $('textDeleteBtn').addEventListener('click', () => {
+      if (state.textSelectedId) deleteTextById(state.textSelectedId);
+    });
+    $('textEditApplyBtn').addEventListener('click', () => {
+      const v = readTextForm();
+      if (v) applyTextChange(state.textSelectedId, v.text, v.style);
+    });
+    $('textEditBold').addEventListener('click', () => {
+      $('textEditBold').classList.toggle('active');
+    });
+    $('textEditItalic').addEventListener('click', () => {
+      $('textEditItalic').classList.toggle('active');
+    });
+    $('textEditResetBtn').addEventListener('click', () => {
+      const page = currentPage();
+      if (!page || !(page.textEdits || []).length) return;
+      page.textEdits = [];
+      state.textSelectedId = null;
+      closeInlineText(false);
+      snapshot(); renderTextEditUI(); render();
+      toast('已还原本页全部文字修改');
+    });
+    const inline = $('inlineTextEditor');
+    inline.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); closeInlineText(false); render(); }
+      else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); closeInlineText(true); }
+    });
+    inline.addEventListener('blur', () => closeInlineText(true));
+
     // 快捷键
     document.addEventListener('keydown', (e) => {
       const inField = /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
@@ -1898,9 +2291,13 @@
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); dom.fileInput.click(); return; }
       if (inField) return;
       if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (state.tool === 'text' && state.textSelectedId) { e.preventDefault(); deleteTextById(state.textSelectedId); return; }
         if (state.selectedRegionId) { e.preventDefault(); removeRegion(state.selectedRegionId); }
       }
-      if (e.key === 'Escape') { state.selectedRegionId = null; render(); renderRegionList(); }
+      if (e.key === 'Escape') {
+        if (state.tool === 'text') { state.textAdding = false; state.textSelectedId = null; closeInlineText(false); renderTextEditUI(); }
+        state.selectedRegionId = null; render(); renderRegionList();
+      }
     });
 
     // 松开空格恢复原工具；窗口失焦时同样恢复，避免“卡在”平移模式
