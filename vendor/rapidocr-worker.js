@@ -1,23 +1,47 @@
 /* =========================================================================
- * RapidOCR 本地识别 Worker
+ * RapidOCR 本地识别 Worker（多源容错，跨设备/跨网络稳定加载）
  * -------------------------------------------------------------------------
  * 开源组件与许可证：
- *   - ONNX Runtime Web 1.22.0            MIT        https://github.com/microsoft/onnxruntime
+ *   - ONNX Runtime Web 1.19.2            MIT        https://github.com/microsoft/onnxruntime
  *   - RapidOCR / PaddleOCR PP-OCRv4 模型 Apache-2.0 https://github.com/RapidAI/RapidOCR
- *   - ppocr_keys_v1.txt 字典            Apache-2.0 https://github.com/PaddlePaddle/PaddleOCR
- * 模型与运行时均从公开 CDN 拉取并缓存在浏览器，识别全程在本设备完成，文件不上传。
+ * 运行时与模型优先从本站点 vendor/ 本地加载（完全离线可用、不依赖外部 CDN），
+ * 仅当本地文件缺失时才回退到多个公开镜像。识别全程在本设备完成，文件不上传。
  * ========================================================================= */
-importScripts('https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js');
+const BASE = new URL('./', self.location.href).href; // vendor/ 目录
+const ORT_CDNS = [
+  BASE + 'ort/ort.min.js',
+  'https://unpkg.com/onnxruntime-web@1.19.2/dist/ort.min.js',
+  'https://registry.npmmirror.com/onnxruntime-web/1.19.2/files/dist/ort.min.js',
+  'https://fastly.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js',
+  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/ort.min.js'
+];
+let ortLoaded = false, ortErr = null;
+for (const src of ORT_CDNS) {
+  try { importScripts(src); ortLoaded = !!self.ort; if (ortLoaded) break; }
+  catch (e) { ortErr = e; }
+}
+if (!ortLoaded) throw new Error('无法加载开源推理运行时：' + (ortErr && ortErr.message || '所有镜像均不可用'));
 
-ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+// 优先本地 WASM；本地资源随站点一起部署，换设备无需重复拉取外部 CDN
+const ORT_VER = '1.19.2';
+ort.env.wasm.wasmPaths = BASE + 'ort/';
 ort.env.wasm.numThreads = 1; // GitHub Pages 无法设置 COOP/COEP，禁用多线程避免 SharedArrayBuffer 依赖
 
-const ORT_VER = '1.22.0';
 const MODEL_BASE = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/master/onnx/PP-OCRv4/';
 const URLS = {
-  det: MODEL_BASE + 'det/ch_PP-OCRv4_det_mobile.onnx',
-  rec: MODEL_BASE + 'rec/ch_PP-OCRv4_rec_mobile.onnx',
+  det: [
+    BASE + 'models/ch_PP-OCRv4_det_mobile.onnx',
+    MODEL_BASE + 'det/ch_PP-OCRv4_det_mobile.onnx'
+  ],
+  rec: [
+    BASE + 'models/ch_PP-OCRv4_rec_mobile.onnx',
+    MODEL_BASE + 'rec/ch_PP-OCRv4_rec_mobile.onnx'
+  ]
 };
+// 老设备（如部分 iOS Safari）Worker 内没有 OffscreenCanvas，交由上层回退 Tesseract.js
+if (typeof OffscreenCanvas === 'undefined') {
+  throw new Error('当前设备的浏览器不支持 Worker 离屏画布，将使用备用开源引擎');
+}
 
 let detSession = null, recSession = null, DICT = null;
 let cache = {}; // 简单内存缓存，避免同一会话重复下载
@@ -26,11 +50,9 @@ function report(stage, pct, extra) {
   self.postMessage({ type: 'progress', stage, pct, extra: extra || '' });
 }
 
-async function fetchBuffer(url, label, base, span) {
-  if (cache[url]) return cache[url];
-  report(label, base);
+async function fetchOne(url, label, base, span) {
   const res = await fetch(url, { mode: 'cors', credentials: 'omit' });
-  if (!res.ok) throw new Error(`${label}下载失败（HTTP ${res.status}）`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const total = Number(res.headers.get('content-length')) || 0;
   let buf;
   if (res.body && total > 0) {
@@ -49,9 +71,25 @@ async function fetchBuffer(url, label, base, span) {
   } else {
     buf = new Uint8Array(await res.arrayBuffer());
   }
-  report(label, base + span);
-  cache[url] = buf;
   return buf;
+}
+
+async function fetchBuffer(sources, label, base, span) {
+  const urls = Array.isArray(sources) ? sources : [sources];
+  for (const url of urls) {
+    if (cache[url]) return cache[url];
+  }
+  report(label, base);
+  let lastErr = null;
+  for (const url of urls) {
+    try {
+      const buf = await fetchOne(url, label, base, span);
+      report(label, base + span);
+      cache[url] = buf;
+      return buf;
+    } catch (e) { lastErr = e; }
+  }
+  throw new Error(`${label}失败（已尝试 ${urls.length} 个来源：${lastErr ? lastErr.message : '未知'}）`);
 }
 
 
