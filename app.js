@@ -53,7 +53,10 @@
     sensitiveWords: ['身份证号', '手机号', '银行卡号', '密码', '机密'],
     drag: null,
     comparePos: 50,
-    ocrBusy: false
+    ocrBusy: false,
+    // 空格键临时平移：按住时切换为 pan，松开恢复原工具
+    spaceHeld: false,
+    spacePrevTool: null
   };
 
   Object.defineProperties(state, {
@@ -88,6 +91,11 @@
     historyIndex: {
       get() { return state.doc ? state.doc.historyIndex : -1; },
       set(v) { if (state.doc) state.doc.historyIndex = v; }
+    },
+    // 选中的 OCR 候选（用于逐条查看与批量选择打码），键为 lineIndex:pos
+    selectedMatches: {
+      get() { return state.doc ? state.doc.selectedMatches : []; },
+      set(v) { if (state.doc) state.doc.selectedMatches = v; }
     }
   });
 
@@ -158,7 +166,7 @@
     return {
       id: uid(), name, type, pages,
       currentPage: 0, selectedRegionId: null,
-      matches: [], activeMatch: -1,
+      matches: [], activeMatch: -1, selectedMatches: [],
       history: [], historyIndex: -1
     };
   }
@@ -211,6 +219,7 @@
     state.drag = null;
     activePointers.clear();
     pinch = null;
+    if (state.spaceHeld) setSpacePan(false);
     $('searchInput').value = '';
     closeDrawers();
     fitZoom();
@@ -231,6 +240,7 @@
       state.drag = null;
       activePointers.clear();
       pinch = null;
+      if (state.spaceHeld) setSpacePan(false);
       $('searchInput').value = '';
     }
     if (!state.docs.length) dom.dropzone.hidden = false;
@@ -423,23 +433,30 @@
   }
 
   // ==================== 缩放 ====================
-  function setZoom(z) {
+  // 以屏幕坐标 (clientX, clientY) 为锚点缩放，缩放后该点下的文档内容保持不动。
+  const MIN_ZOOM = 0.1, MAX_ZOOM = 6;
+  function zoomAtPoint(nextZoom, clientX, clientY, quantize) {
     const page = currentPage();
     if (!page) return;
-    const next = clamp(Math.round(z * 100) / 100, 0.1, 6);
-    if (next === state.zoom) return;
-    const vr = dom.viewer.getBoundingClientRect();
+    const next = clamp(quantize ? Math.round(nextZoom * 100) / 100 : nextZoom, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(next - state.zoom) < 0.0001) return;
     const mr = dom.main.getBoundingClientRect();
-    const cx = vr.left + vr.width / 2;
-    const cy = vr.top + vr.height / 2;
-    const px = (cx - mr.left) / state.zoom;
-    const py = (cy - mr.top) / state.zoom;
+    const px = (clientX - mr.left) / state.zoom;
+    const py = (clientY - mr.top) / state.zoom;
     state.zoom = next;
     render();
     const nr = dom.main.getBoundingClientRect();
-    dom.viewer.scrollLeft += (nr.left + px * state.zoom) - cx;
-    dom.viewer.scrollTop += (nr.top + py * state.zoom) - cy;
+    dom.viewer.scrollLeft += (nr.left + px * state.zoom) - clientX;
+    dom.viewer.scrollTop += (nr.top + py * state.zoom) - clientY;
     $('zoomValue').textContent = Math.round(state.zoom * 100) + '%';
+  }
+
+  // 按钮/重置缩放：以视口中心为锚点
+  function setZoom(z) {
+    const page = currentPage();
+    if (!page) return;
+    const vr = dom.viewer.getBoundingClientRect();
+    zoomAtPoint(z, vr.left + vr.width / 2, vr.top + vr.height / 2, true);
   }
 
   function fitZoom() {
@@ -452,6 +469,33 @@
     $('zoomValue').textContent = Math.round(state.zoom * 100) + '%';
     dom.viewer.scrollLeft = 0; dom.viewer.scrollTop = 0;
     render();
+  }
+
+  // ==================== 工具切换 ====================
+  function applyTool(tool) {
+    state.tool = tool;
+    document.querySelectorAll('[data-tool]').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool));
+    dom.stack.classList.toggle('tool-select', tool === 'select');
+    dom.stack.classList.toggle('tool-pan', tool === 'pan');
+    render();
+  }
+
+  // 空格键临时平移：按住切到 pan，松开恢复原工具
+  function setSpacePan(active) {
+    if (state.spaceHeld === active) return;
+    if (active) {
+      if (state.tool === 'pan') { state.spacePrevTool = 'pan'; state.spaceHeld = true; dom.stack.classList.add('space-panning'); return; }
+      state.spacePrevTool = state.tool;
+      state.spaceHeld = true;
+      applyTool('pan');
+      dom.stack.classList.add('space-panning');
+    } else {
+      state.spaceHeld = false;
+      dom.stack.classList.remove('space-panning');
+      const prev = state.spacePrevTool || 'draw';
+      state.spacePrevTool = null;
+      applyTool(prev);
+    }
   }
 
   // ==================== 区域操作 ====================
@@ -575,7 +619,10 @@
     if (pinch && activePointers.size >= 2) {
       const pts = [...activePointers.values()].slice(0, 2);
       const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-      setZoom(pinch.zoom * d / pinch.dist);
+      // 以双指中点为锚点，连续缩放（不量化），手势更自然可控
+      const mx = (pts[0].x + pts[1].x) / 2;
+      const my = (pts[0].y + pts[1].y) / 2;
+      zoomAtPoint(pinch.zoom * d / pinch.dist, mx, my, false);
       return;
     }
     if (!state.drag || !state.doc) return;
@@ -778,15 +825,30 @@
     const page = currentPage();
     const q = $('searchInput').value.trim();
     if (!page || !page.lines.length || !q) {
-      state.matches = []; state.activeMatch = -1;
+      state.matches = []; state.activeMatch = -1; state.selectedMatches = [];
     } else {
       const lower = q.toLowerCase();
-      state.matches = page.lines.map((line, i) => {
-        const pos = line.text.toLowerCase().indexOf(lower);
-        if (pos < 0) return null;
-        return { lineIndex: i, text: line.text, bbox: keywordBBox(line, pos, q.length), pos };
-      }).filter(Boolean);
-      state.activeMatch = state.matches.length ? 0 : -1;
+      const matches = [];
+      // 一行内关键词可能出现多次：逐一记录为独立候选，不遗漏任何一个结果
+      page.lines.forEach((line, i) => {
+        const text = line.text.toLowerCase();
+        let from = 0, pos;
+        while ((pos = text.indexOf(lower, from)) >= 0) {
+          matches.push({
+            key: i + ':' + pos,
+            lineIndex: i, pos,
+            text: line.text,
+            bbox: keywordBBox(line, pos, q.length),
+            conf: line.conf
+          });
+          from = pos + Math.max(1, q.length);
+        }
+      });
+      state.matches = matches;
+      state.activeMatch = matches.length ? 0 : -1;
+      // 保留仍有效的选中项，新候选默认不选中
+      const valid = new Set(matches.map((m) => m.key));
+      state.selectedMatches = state.selectedMatches.filter((k) => valid.has(k));
     }
     renderOcrUI(); render(); updateSearchUI();
     if (q && state.matches.length) toast(`找到 ${state.matches.length} 处匹配`);
@@ -808,7 +870,7 @@
     if (!m) return;
     addRegion(rectForMatch(m));
     snapshot(); renderAll();
-    toast('已对该文本框打码');
+    toast('已对该候选打码');
   }
 
   function maskAllMatches() {
@@ -817,6 +879,16 @@
     state.matches.forEach((m) => addRegion(rectForMatch(m)));
     snapshot(); renderAll();
     toast(`已批量打码 ${n} 处文字`);
+  }
+
+  function maskSelectedMatches() {
+    if (!state.selectedMatches.length) return;
+    const sel = new Set(state.selectedMatches);
+    const targets = state.matches.filter((m) => sel.has(m.key));
+    if (!targets.length) return;
+    targets.forEach((m) => addRegion(rectForMatch(m)));
+    snapshot(); renderAll();
+    toast(`已打码选中 ${targets.length} 处文字`);
   }
 
   function focusMatch(index) {
@@ -832,9 +904,13 @@
 
   function highlightText(text, q) {
     if (!q) return escapeHTML(text);
-    const i = text.toLowerCase().indexOf(q.toLowerCase());
-    if (i < 0) return escapeHTML(text);
-    return escapeHTML(text.slice(0, i)) + '<mark>' + escapeHTML(text.slice(i, i + q.length)) + '</mark>' + escapeHTML(text.slice(i + q.length));
+    const lower = text.toLowerCase(), needle = q.toLowerCase();
+    let out = '', from = 0, i;
+    while ((i = lower.indexOf(needle, from)) >= 0) {
+      out += escapeHTML(text.slice(from, i)) + '<mark>' + escapeHTML(text.slice(i, i + q.length)) + '</mark>';
+      from = i + q.length;
+    }
+    return out + escapeHTML(text.slice(from));
   }
 
   function applySensitiveWord(word, mask) {
@@ -899,7 +975,7 @@
         closeDrawers();
         state.currentPage = i;
         state.selectedRegionId = null;
-        state.matches = []; state.activeMatch = -1;
+        state.matches = []; state.activeMatch = -1; state.selectedMatches = [];
         $('searchInput').value = '';
         renderAll();
       });
@@ -911,35 +987,83 @@
   function renderOcrUI() {
     const page = currentPage();
     $('ocrBoxCount').textContent = page ? String(page.lines.length) : '0';
+    $('matchCount').textContent = String(state.matches.length);
     $('maskAllBtn').disabled = state.matches.length === 0;
+
+    // ---------- 匹配候选：完整列出每一个命中（含同一行多次出现）----------
+    const mPanel = $('matchPanel');
+    const mList = $('matchList');
+    const q = $('searchInput').value.trim();
+    mPanel.hidden = state.matches.length === 0;
+    mList.innerHTML = '';
+    const selSet = new Set(state.selectedMatches);
+    state.matches.forEach((m, i) => {
+      const row = document.createElement('div');
+      row.className = 'match-item' + (i === state.activeMatch ? ' active' : '') + (selSet.has(m.key) ? ' selected' : '');
+      const ctx = matchContext(m, q);
+      row.innerHTML =
+        `<input type="checkbox" class="match-check" ${selSet.has(m.key) ? 'checked' : ''} aria-label="选择候选 ${i + 1}">` +
+        `<span class="match-idx">${i + 1}</span>` +
+        `<span class="match-body"><strong>${highlightText(m.text, q)}</strong>` +
+        `<small>第 ${m.lineIndex + 1} 行 · 置信度 ${Math.round((m.conf || 0) * 100)}%${ctx ? ' · ' + ctx : ''}</small></span>` +
+        `<span class="match-ops">` +
+        `<button class="match-locate" title="定位到画布"><svg class="ico"><use href="#i-eye"/></svg></button>` +
+        `<button class="match-mask" title="为该候选打码">+</button></span>`;
+      row.querySelector('.match-check').addEventListener('change', (e) => {
+        if (e.target.checked) {
+          if (!state.selectedMatches.includes(m.key)) state.selectedMatches.push(m.key);
+        } else {
+          state.selectedMatches = state.selectedMatches.filter((k) => k !== m.key);
+        }
+        row.classList.toggle('selected', e.target.checked);
+        updateSearchUI();
+      });
+      row.querySelector('.match-locate').addEventListener('click', (e) => { e.stopPropagation(); focusMatch(i); });
+      row.querySelector('.match-mask').addEventListener('click', (e) => { e.stopPropagation(); maskMatch(i); });
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('input,button')) return;
+        focusMatch(i);
+      });
+      mList.appendChild(row);
+    });
+    $('matchSelectAll').checked = state.matches.length > 0 && selSet.size === state.matches.length;
+    $('matchSelectAll').indeterminate = selSet.size > 0 && selSet.size < state.matches.length;
+
+    // ---------- 全部识别文本框 ----------
     const box = $('ocrLines');
     if (!page || !page.lines.length) {
       box.innerHTML = '<div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-scan"/></svg><p>点击工具栏「识别当前页文字」<br>开始 OCR 识别</p></div>';
       return;
     }
-    const q = $('searchInput').value.trim();
     box.innerHTML = '';
     page.lines.forEach((line, i) => {
-      const matchIndex = state.matches.findIndex((m) => m.lineIndex === i);
-      const matched = matchIndex >= 0;
+      const matchIndices = state.matches.map((m, mi) => (m.lineIndex === i ? mi : -1)).filter((x) => x >= 0);
+      const matched = matchIndices.length > 0;
       const row = document.createElement('div');
       row.className = 'ocr-line' + (matched ? ' match' : '');
       row.innerHTML =
         `<span class="ln-idx">${i + 1}</span>` +
         `<span class="ln-text">${highlightText(line.text, q)}</span>` +
-        (matched ? `<button class="ln-mask" title="为该关键词打码">+</button>` : '');
-      if (matched) {
-        row.querySelector('.ln-mask').addEventListener('click', (e) => {
-          e.stopPropagation();
-          maskMatch(matchIndex);
-        });
-      }
+        (matched ? `<span class="ln-hits">${matchIndices.length} 处</span>` : '');
       row.addEventListener('click', () => {
-        if (matched) focusMatch(matchIndex);
+        if (matched) focusMatch(matchIndices[0]);
         else toast('该行未匹配关键词，无法打码');
       });
       box.appendChild(row);
     });
+  }
+
+  // 候选的上下文摘要（命中词前后的内容），便于在多条结果中辨认
+  function matchContext(m, q) {
+    const text = m.text || '';
+    const pos = m.pos || 0;
+    const len = q.length;
+    const before = text.slice(Math.max(0, pos - 14), pos).trim();
+    const after = text.slice(pos + len, pos + len + 14).trim();
+    const parts = [];
+    if (before) parts.push('…' + before);
+    if (after) parts.push(after + '…');
+    return parts.join(' ');
   }
 
   function renderRegionList() {
@@ -988,6 +1112,11 @@
     $('searchCount').textContent = q ? `${state.matches.length} 处` : '';
     $('searchClear').hidden = !q;
     $('maskAllBtn').disabled = state.matches.length === 0;
+    $('matchCount').textContent = String(state.matches.length);
+    $('selectedCount').textContent = String(state.selectedMatches.length);
+    $('maskSelectedBtn').disabled = state.selectedMatches.length === 0;
+    $('matchSelectAll').checked = state.matches.length > 0 && state.selectedMatches.length === state.matches.length;
+    $('matchSelectAll').indeterminate = state.selectedMatches.length > 0 && state.selectedMatches.length < state.matches.length;
   }
 
   function updateStatus() {
@@ -1104,9 +1233,45 @@
     dom.stack.addEventListener('pointermove', onPointerMove);
     dom.stack.addEventListener('pointerup', onPointerUp);
     dom.stack.addEventListener('pointercancel', onPointerUp);
+    // 触控板/滚轮手势：
+    //  - 捏合（浏览器映射为 ctrlKey）或 Ctrl+滚轮 → 以指针为锚点平滑缩放
+    //  - 双指滚动 / 普通滚轮 → 平移画布（Shift 交换为水平）
+    //  deltaMode 归一化 + rAF 合并，避免高频小位移造成抖动与大幅跳变
+    const wheelAccum = { dx: 0, dy: 0, ctrl: false, x: 0, y: 0 };
+    let wheelRAF = 0;
+    const normalizeWheel = (e) => {
+      let dx = e.deltaX, dy = e.deltaY;
+      if (e.deltaMode === 1) { dx *= 16; dy *= 16; }
+      else if (e.deltaMode === 2) { dx *= dom.viewer.clientWidth; dy *= dom.viewer.clientHeight; }
+      return { dx, dy };
+    };
+    const flushWheel = () => {
+      wheelRAF = 0;
+      const a = wheelAccum;
+      if (!state.doc) { a.dx = a.dy = 0; a.ctrl = false; return; }
+      if (a.ctrl) {
+        const dy = clamp(a.dy, -180, 180);
+        if (Math.abs(dy) > 0.4) {
+          const factor = Math.exp(-dy * 0.0014);
+          zoomAtPoint(state.zoom * factor, a.x, a.y, false);
+        }
+      } else {
+        dom.viewer.scrollLeft += a.dx;
+        dom.viewer.scrollTop += a.dy;
+      }
+      a.dx = a.dy = 0; a.ctrl = false;
+    };
     dom.stack.addEventListener('wheel', (e) => {
+      if (!state.doc) return;
       e.preventDefault();
-      setZoom(state.zoom + (e.deltaY < 0 ? 0.1 : -0.1));
+      let { dx, dy } = normalizeWheel(e);
+      if (e.shiftKey && !e.ctrlKey) { const t = dx; dx = dy; dy = t; }
+      const a = wheelAccum;
+      if (a.ctrl !== !!e.ctrlKey) flushWheel(); // 缩放/平移模式切换，先冲刷避免混用锚点
+      a.ctrl = !!e.ctrlKey;
+      a.x = e.clientX; a.y = e.clientY;
+      a.dx += dx; a.dy += dy;
+      if (!wheelRAF) wheelRAF = requestAnimationFrame(flushWheel);
     }, { passive: false });
 
     // 对比分割线
@@ -1127,11 +1292,13 @@
 
     // 工具栏
     document.querySelectorAll('[data-tool]').forEach((b) => b.addEventListener('click', () => {
-      state.tool = b.dataset.tool;
-      document.querySelectorAll('[data-tool]').forEach((x) => x.classList.toggle('active', x === b));
-      dom.stack.classList.toggle('tool-select', state.tool === 'select');
-      dom.stack.classList.toggle('tool-pan', state.tool === 'pan');
-      render();
+      // 空格按住期间切换工具：更新恢复目标，保持平移状态
+      if (state.spaceHeld) {
+        state.spacePrevTool = b.dataset.tool;
+        document.querySelectorAll('[data-tool]').forEach((x) => x.classList.toggle('active', x === b));
+        return;
+      }
+      applyTool(b.dataset.tool);
     }));
     $('zoomOutBtn').addEventListener('click', () => setZoom(state.zoom - 0.1));
     $('zoomInBtn').addEventListener('click', () => setZoom(state.zoom + 0.1));
@@ -1166,6 +1333,11 @@
       $('searchInput').value = ''; runSearch(); $('searchInput').focus();
     });
     $('maskAllBtn').addEventListener('click', maskAllMatches);
+    $('maskSelectedBtn').addEventListener('click', maskSelectedMatches);
+    $('matchSelectAll').addEventListener('change', (e) => {
+      state.selectedMatches = e.target.checked ? state.matches.map((m) => m.key) : [];
+      renderOcrUI(); updateSearchUI();
+    });
 
     // 右侧设置
     document.querySelectorAll('#typeSegment button').forEach((b) => b.addEventListener('click', () => {
@@ -1208,6 +1380,12 @@
     // 快捷键
     document.addEventListener('keydown', (e) => {
       const inField = /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
+      // 空格：按住临时切换为移动画布（输入框内不触发）
+      if ((e.code === 'Space' || e.key === ' ') && !inField && !state.ocrBusy) {
+        e.preventDefault();
+        if (!e.repeat) setSpacePan(true);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault(); e.shiftKey ? redo() : undo(); return;
       }
@@ -1219,6 +1397,14 @@
       }
       if (e.key === 'Escape') { state.selectedRegionId = null; render(); renderRegionList(); }
     });
+
+    // 松开空格恢复原工具；窗口失焦时同样恢复，避免“卡在”平移模式
+    document.addEventListener('keyup', (e) => {
+      if (e.code === 'Space' || e.key === ' ') {
+        if (state.spaceHeld) { e.preventDefault(); setSpacePan(false); }
+      }
+    });
+    window.addEventListener('blur', () => { if (state.spaceHeld) setSpacePan(false); });
 
     window.addEventListener('resize', () => {
       if (window.innerWidth > 1060) closeDrawers();
@@ -1238,6 +1424,7 @@
     renderRegionList();
     updateToolbar();
     updateHistoryButtons();
+    updateSearchUI();
     bindEvents();
   }
 
