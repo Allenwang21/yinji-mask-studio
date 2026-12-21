@@ -50,6 +50,7 @@
     view: 'after',
     showOcr: true,
     ocrLang: 'chi_sim+eng',
+    ocrEngine: 'rapid',
     sensitiveWords: ['身份证号', '手机号', '银行卡号', '密码', '机密'],
     drag: null,
     comparePos: 50,
@@ -96,6 +97,11 @@
     selectedMatches: {
       get() { return state.doc ? state.doc.selectedMatches : []; },
       set(v) { if (state.doc) state.doc.selectedMatches = v; }
+    },
+    // 规则智能检测候选（按类别分组的建议，需人工确认后才打码）
+    patternMatches: {
+      get() { return state.doc ? state.doc.patternMatches : []; },
+      set(v) { if (state.doc) state.doc.patternMatches = v; }
     }
   });
 
@@ -166,7 +172,7 @@
     return {
       id: uid(), name, type, pages,
       currentPage: 0, selectedRegionId: null,
-      matches: [], activeMatch: -1, selectedMatches: [],
+      matches: [], activeMatch: -1, selectedMatches: [], patternMatches: [],
       history: [], historyIndex: -1
     };
   }
@@ -311,17 +317,31 @@
         ctx.drawImage(tmp, 0, 0, tw, th, r.x, r.y, r.w, r.h);
         ctx.imageSmoothingEnabled = true;
       } else if (r.type === 'blur') {
-        const radius = Math.max(1, (r.intensity || 12) * 0.45);
-        const pad = Math.ceil(radius * 2.5) + 4;
-        const tmp = document.createElement('canvas');
-        tmp.width = Math.max(1, Math.round(r.w) + pad * 2);
-        tmp.height = Math.max(1, Math.round(r.h) + pad * 2);
-        const tc = tmp.getContext('2d');
+        // 旧实现只按强度做 0.45x 像素的 ctx.filter 模糊，半径过小、且源矩形越界时会被裁剪，
+        // 实际几乎遮不住文字。改为「降采样 + 回放大 + 卷积模糊」两级处理：
+        // 即使浏览器不支持 Canvas filter，降采样本身也能可靠地抹掉文字细节。
+        const k = clamp(Math.round(2 + (r.intensity || 12) * 0.9), 3, 40);
+        const pad = Math.ceil(k * 1.6) + 8;
+        const tw = Math.round(r.w) + pad * 2;
+        const th = Math.round(r.h) + pad * 2;
+        const src = document.createElement('canvas');
+        src.width = tw; src.height = th;
+        const sc = src.getContext('2d');
+        sc.fillStyle = '#fff'; sc.fillRect(0, 0, tw, th);
+        // 整页按偏移绘制，天然处理区域贴近页面边缘的情况，避免负源矩形被裁剪
+        sc.drawImage(page.canvas, pad - r.x, pad - r.y);
+        const small = document.createElement('canvas');
+        small.width = Math.max(1, Math.ceil(tw / k));
+        small.height = Math.max(1, Math.ceil(th / k));
+        const tc = small.getContext('2d');
         tc.imageSmoothingEnabled = true;
-        tc.filter = `blur(${radius}px)`;
-        tc.drawImage(page.canvas, r.x - pad, r.y - pad, tmp.width, tmp.height, 0, 0, tmp.width, tmp.height);
-        tc.filter = 'none';
-        ctx.drawImage(tmp, r.x - pad, r.y - pad);
+        tc.drawImage(src, 0, 0, small.width, small.height);
+        ctx.save();
+        ctx.beginPath(); ctx.rect(r.x, r.y, r.w, r.h); ctx.clip();
+        if (typeof ctx.filter === 'string') ctx.filter = `blur(${Math.max(2, k * 0.7)}px)`;
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(small, 0, 0, small.width, small.height, r.x - pad, r.y - pad, tw, th);
+        ctx.restore();
       }
       ctx.restore();
     }
@@ -770,53 +790,124 @@
     return lines;
   }
 
+  // ---- 开源引擎：RapidOCR（ONNX Runtime Web / PP-OCRv4）----------
+  let rapidWorker = null, rapidSeq = 0;
+  const rapidPending = new Map();
+
+  function setOcrProgress(text, pct) {
+    $('ocrStatus').textContent = text;
+    $('ocrProgress').style.width = clamp(pct, 0, 100) + '%';
+  }
+
+  function ensureRapidWorker() {
+    if (rapidWorker) return rapidWorker;
+    rapidWorker = new Worker(new URL('vendor/rapidocr-worker.js', location.href));
+    rapidWorker.onmessage = (e) => {
+      const m = e.data || {};
+      if (m.type === 'progress') { setOcrProgress(m.stage, m.pct); return; }
+      const p = rapidPending.get(m.id);
+      if (!p) return;
+      rapidPending.delete(m.id);
+      if (m.type === 'error') p.reject(new Error(m.message));
+      else if (m.type === 'result') p.resolve(m.words || []);
+    };
+    rapidWorker.onerror = (e) => {
+      const err = new Error(e.message || '开源识别 Worker 异常');
+      rapidPending.forEach((p) => p.reject(err));
+      rapidPending.clear();
+      rapidWorker.terminate(); rapidWorker = null;
+    };
+    return rapidWorker;
+  }
+
+  function runRapidOcr(page) {
+    const w = ensureRapidWorker();
+    const id = ++rapidSeq;
+    const ctx = page.canvas.getContext('2d');
+    const img = ctx.getImageData(0, 0, page.width, page.height);
+    const buf = img.data.buffer;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        rapidPending.delete(id);
+        reject(new Error('开源模型加载超时，请检查网络后重试'));
+      }, 180000);
+      rapidPending.set(id, {
+        resolve: (words) => { clearTimeout(timer); resolve(words); },
+        reject: (err) => { clearTimeout(timer); reject(err); }
+      });
+      w.postMessage({ type: 'recognize', id, buffer: buf, width: page.width, height: page.height }, [buf]);
+    });
+  }
+
+  // ---- 开源引擎：Tesseract.js（Apache-2.0，作为兜底）----------
+  function runTesseractOcr(page) {
+    if (!window.Tesseract) throw new Error('Tesseract.js 组件未加载，请检查网络后刷新');
+    const asset = (p) => new URL(p, location.href).href;
+    const timeout = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('识别超时，请刷新页面后重试')), 120000));
+    const job = Tesseract.recognize(page.canvas, state.ocrLang, {
+      workerPath: asset('vendor/tesseract-worker.min.js'),
+      workerBlobURL: false,
+      // 核心与语言模型走 jsDelivr 官方 npm 包，避免 GitHub Pages 大文件传输过慢
+      logger: (m) => {
+        const pct = Math.round((m.progress || 0) * 100);
+        setOcrProgress(statusText(m.status) +
+          (m.status === 'recognizing text' || m.status === 'loading language traineddata' ? ' ' + pct + '%' : ''), pct);
+      }
+    }).then(({ data }) => (data.words || []).map((w) => ({
+      text: w.text,
+      bbox: { x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 },
+      conf: (w.confidence || 0) / 100
+    })));
+    return Promise.race([job, timeout]);
+  }
+
+  function applyOcrWords(page, words) {
+    page.ocr = (words || []).map((w) => ({
+      text: w.text,
+      bbox: { x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 },
+      conf: w.conf
+    }));
+    page.lines = groupLines(page.ocr);
+    page.ocrDone = true;
+    runSearch();
+    renderOcrUI();
+    detectPatterns();
+    toast(`识别完成：${page.lines.length} 个文本框（${state.ocrEngine === 'rapid' ? 'RapidOCR' : 'Tesseract.js'}）`);
+  }
+
   async function runOcr() {
     const page = currentPage();
     if (!page || state.ocrBusy) return;
-    if (!window.Tesseract) { toast('OCR 组件未加载，请检查网络后刷新'); return; }
-    let ocrTimer;
     state.ocrBusy = true;
     $('ocrOverlay').hidden = false;
     $('ocrBtn').disabled = true;
-    $('ocrStatus').textContent = '准备中';
-    $('ocrProgress').style.width = '0%';
+    setOcrProgress('准备中', 0);
     try {
-      const asset = (p) => new URL(p, location.href).href;
-      const timeout = new Promise((_, reject) => {
-        ocrTimer = setTimeout(() => reject(new Error('识别超时，请刷新页面后重试')), 120000);
-      });
-      const job = Tesseract.recognize(page.canvas, state.ocrLang, {
-        workerPath: asset('vendor/tesseract-worker.min.js'),
-        workerBlobURL: false,
-        // 核心与语言模型走 jsDelivr 官方 npm 包：GitHub Pages 在国内传大文件极慢（约 36KB/s），
-        // 而 CDN 走已缓存包，1-2 秒即可完成。不指定 corePath/langPath 即使用 Tesseract 内置 CDN 路径。
-        logger: (m) => {
-          const pct = Math.round((m.progress || 0) * 100);
-          $('ocrStatus').textContent = statusText(m.status) + (m.status === 'recognizing text' || m.status === 'loading language traineddata' ? ' ' + pct + '%' : '');
-          $('ocrProgress').style.width = pct + '%';
+      let words;
+      if (state.ocrEngine === 'rapid') {
+        try {
+          words = await runRapidOcr(page);
+        } catch (e) {
+          console.warn('RapidOCR 失败，自动回退 Tesseract.js：', e);
+          toast('RapidOCR 加载失败，已自动回退到 Tesseract.js');
+          state.ocrEngine = 'tesseract';
+          $('ocrEngineSelect').value = 'tesseract';
+          setOcrProgress('正在加载备用开源引擎', 5);
+          words = await runTesseractOcr(page);
         }
-      });
-      const { data } = await Promise.race([job, timeout]);
-      clearTimeout(ocrTimer);
-      page.ocr = (data.words || []).map((w) => ({
-        text: w.text,
-        bbox: { x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1 },
-        conf: w.confidence
-      }));
-      page.lines = groupLines(page.ocr);
-      page.ocrDone = true;
-      runSearch();
-      renderOcrUI();
-      toast(`识别完成：${page.lines.length} 个文本框`);
+      } else {
+        words = await runTesseractOcr(page);
+      }
+      applyOcrWords(page, words);
     } catch (e) {
       console.error(e);
       toast('识别失败：' + (e.message || '未知错误'));
     } finally {
-      clearTimeout(ocrTimer);
       state.ocrBusy = false;
       $('ocrOverlay').hidden = true;
       $('ocrBtn').disabled = false;
-      render(); updateStatus();
+      render(); updateStatus(); updateToolbar();
     }
   }
 
@@ -923,6 +1014,145 @@
     }
   }
 
+  // ==================== 规则智能检测（参照 Acrobat / Foxit / Offline Redact） ====================
+  // 只给出建议、不自动执行；带内置校验规则（身份证校验码、银行卡 Luhn）降低误报。
+  const PATTERN_RULES = [
+    { key: 'id', label: '身份证号', re: /\d{17}[\dXx]/g, validate: validIdCard, note: '18 位校验码通过' },
+    { key: 'phone', label: '手机号', re: /1[3-9]\d{9}/g, validate: null, note: '11 位手机号格式' },
+    { key: 'bank', label: '银行卡号', re: /\d{16,19}/g, validate: luhnValid, note: 'Luhn 校验通过' },
+    { key: 'email', label: '邮箱', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, note: '邮箱格式' },
+    { key: 'date', label: '日期', re: /(?:19|20)\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}/g, note: '日期格式' }
+  ];
+  let selectedPatterns = new Set();
+
+  function validIdCard(s) {
+    if (!/^\d{17}[\dXx]$/.test(s)) return false;
+    const w = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+    const codes = '10X98765432';
+    let sum = 0;
+    for (let i = 0; i < 17; i++) sum += Number(s[i]) * w[i];
+    return codes[sum % 11] === s[17].toUpperCase();
+  }
+
+  function luhnValid(s) {
+    let sum = 0, alt = false;
+    for (let i = s.length - 1; i >= 0; i--) {
+      let n = Number(s[i]);
+      if (alt) { n *= 2; if (n > 9) n -= 9; }
+      sum += n; alt = !alt;
+    }
+    return sum % 10 === 0;
+  }
+
+  function detectPatterns() {
+    const page = currentPage();
+    const out = [];
+    if (page && page.lines.length) {
+      page.lines.forEach((line, li) => {
+        const text = line.text;
+        PATTERN_RULES.forEach((rule) => {
+          rule.re.lastIndex = 0;
+          let m;
+          while ((m = rule.re.exec(text)) !== null) {
+            const s = m[0], st = m.index, en = st + s.length;
+            // 数字类规则要求两侧不再是数字，避免把更长的号码截成片段
+            if (rule.key !== 'email' && rule.key !== 'date') {
+              if (/\d/.test(text[st - 1] || '') || /\d/.test(text[en] || '')) continue;
+            }
+            if (rule.validate && !rule.validate(s)) continue;
+            const bb = keywordBBox(line, st, s.length);
+            out.push({
+              id: rule.key + ':' + li + ':' + st,
+              category: rule.key, label: rule.label, text: s,
+              lineIndex: li, pos: st, bbox: bb, conf: line.conf, note: rule.note
+            });
+          }
+        });
+      });
+    }
+    // 去重（同一位置可能被不同规则命中，保留优先级更高的）
+    const seen = new Set();
+    state.patternMatches = out.filter((x) => {
+      const k = x.lineIndex + ':' + x.pos + ':' + x.text;
+      if (seen.has(k)) return false;
+      seen.add(k); return true;
+    });
+    selectedPatterns = new Set();
+    renderPatternUI();
+  }
+
+  function renderPatternUI() {
+    const list = $('patternList'), sum = $('patternSummary');
+    const items = state.patternMatches;
+    $('detectBtn').disabled = !state.doc;
+    $('detectRunBtn').disabled = !state.doc;
+    if (!items.length) { list.hidden = true; sum.hidden = true; return; }
+    sum.hidden = false; list.hidden = false;
+    const groups = {};
+    items.forEach((x) => { (groups[x.category] = groups[x.category] || []).push(x); });
+    sum.innerHTML = PATTERN_RULES.filter((r) => groups[r.key]).map((r) =>
+      `<span class="pattern-chip${r.key === 'id' || r.key === 'bank' ? ' danger' : ''}">${r.label} ${groups[r.key].length}</span>`
+    ).join('');
+    list.innerHTML = '';
+    PATTERN_RULES.filter((r) => groups[r.key]).forEach((r) => {
+      const head = document.createElement('div');
+      head.className = 'pattern-group-head';
+      head.innerHTML = `<span>${r.label}</span><span>${groups[r.key].length} 处</span>`;
+      list.appendChild(head);
+      groups[r.key].forEach((x) => {
+        const row = document.createElement('div');
+        row.className = 'pattern-item';
+        row.innerHTML =
+          `<input type="checkbox" ${selectedPatterns.has(x.id) ? 'checked' : ''} aria-label="选择 ${escapeHTML(x.text)}">` +
+          `<span class="pattern-body"><strong>${escapeHTML(x.text)}</strong><small>第 ${x.lineIndex + 1} 行 · ${escapeHTML(x.note)} · 置信度 ${Math.round((x.conf || 0) * 100)}%</small></span>` +
+          `<button class="pattern-mark" title="为该候选打码">+</button>`;
+        row.querySelector('input').addEventListener('change', (e) => {
+          if (e.target.checked) selectedPatterns.add(x.id); else selectedPatterns.delete(x.id);
+          updatePatternFoot();
+        });
+        row.querySelector('.pattern-mark').addEventListener('click', () => maskPattern(x));
+        list.appendChild(row);
+      });
+    });
+    const foot = document.createElement('div');
+    foot.className = 'pattern-foot';
+    foot.innerHTML = `<button class="btn btn-primary" id="patternMarkBtn">标记选中项以打码</button>`;
+    list.appendChild(foot);
+    foot.querySelector('button').addEventListener('click', maskSelectedPatterns);
+    updatePatternFoot();
+  }
+
+  function updatePatternFoot() {
+    const b = $('patternMarkBtn');
+    if (b) b.disabled = selectedPatterns.size === 0;
+    if (b) b.textContent = selectedPatterns.size ? `标记选中 ${selectedPatterns.size} 项以打码` : '标记选中项以打码';
+  }
+
+  function rectForPattern(x) {
+    const page = currentPage();
+    const pad = Math.max(2, (x.bbox.y1 - x.bbox.y0) * 0.12);
+    return {
+      x: clamp(x.bbox.x0 - pad, 0, page.width),
+      y: clamp(x.bbox.y0 - pad, 0, page.height),
+      w: clamp(x.bbox.x1 - x.bbox.x0 + pad * 2, 4, page.width),
+      h: clamp(x.bbox.y1 - x.bbox.y0 + pad * 2, 4, page.height)
+    };
+  }
+
+  function maskPattern(x) {
+    addRegion(rectForPattern(x));
+    snapshot(); renderAll();
+    toast(`已对「${x.text}」打码`);
+  }
+
+  function maskSelectedPatterns() {
+    const targets = state.patternMatches.filter((x) => selectedPatterns.has(x.id));
+    if (!targets.length) return;
+    targets.forEach((x) => addRegion(rectForPattern(x)));
+    snapshot(); renderAll();
+    toast(`已按规则标记 ${targets.length} 处敏感信息`);
+  }
+
   // ==================== 界面刷新 ====================
   function renderDocList() {
     const box = $('docList');
@@ -997,7 +1227,10 @@
     mPanel.hidden = state.matches.length === 0;
     mList.innerHTML = '';
     const selSet = new Set(state.selectedMatches);
+    const onlySuspect = $('onlySuspect').checked;
     state.matches.forEach((m, i) => {
+      const suspect = (m.conf || 0) < 0.8;
+      if (onlySuspect && !suspect) return;
       const row = document.createElement('div');
       row.className = 'match-item' + (i === state.activeMatch ? ' active' : '') + (selSet.has(m.key) ? ' selected' : '');
       const ctx = matchContext(m, q);
@@ -1005,7 +1238,7 @@
         `<input type="checkbox" class="match-check" ${selSet.has(m.key) ? 'checked' : ''} aria-label="选择候选 ${i + 1}">` +
         `<span class="match-idx">${i + 1}</span>` +
         `<span class="match-body"><strong>${highlightText(m.text, q)}</strong>` +
-        `<small>第 ${m.lineIndex + 1} 行 · 置信度 ${Math.round((m.conf || 0) * 100)}%${ctx ? ' · ' + ctx : ''}</small></span>` +
+        `<small>第 ${m.lineIndex + 1} 行 · 置信度 ${Math.round((m.conf || 0) * 100)}%${suspect ? '<span class="match-suspect">存疑</span>' : ''}${ctx ? ' · ' + ctx : ''}</small></span>` +
         `<span class="match-ops">` +
         `<button class="match-locate" title="定位到画布"><svg class="ico"><use href="#i-eye"/></svg></button>` +
         `<button class="match-mask" title="为该候选打码">+</button></span>`;
@@ -1142,7 +1375,7 @@
   }
 
   function renderAll() {
-    render(); renderDocList(); renderPageList(); renderOcrUI(); renderRegionList();
+    render(); renderDocList(); renderPageList(); renderOcrUI(); renderRegionList(); renderPatternUI();
     updateStatus(); updateToolbar(); updateHistoryButtons(); updateSearchUI();
   }
 
@@ -1155,6 +1388,64 @@
     ctx.drawImage(page.canvas, 0, 0);
     applyMasks(ctx, page);
     return c;
+  }
+
+  // 导出后自检：逐区域采样比对原图与导出画布，确认遮挡确实生效（参照 PDF24 自证脱敏设计）
+  function verifyMasks() {
+    const d = state.doc;
+    let checked = 0; const failed = [];
+    d.pages.forEach((page, pi) => {
+      if (!page.regions.length) return;
+      const c = maskedCanvas(page);
+      const a = page.canvas.getContext('2d'), b = c.getContext('2d');
+      page.regions.forEach((r) => {
+        checked++;
+        const pts = [
+          [r.x + r.w * 0.25, r.y + r.h * 0.5], [r.x + r.w * 0.5, r.y + r.h * 0.5],
+          [r.x + r.w * 0.75, r.y + r.h * 0.5], [r.x + r.w * 0.5, r.y + r.h * 0.25],
+          [r.x + r.w * 0.5, r.y + r.h * 0.75]
+        ];
+        let diff = 0;
+        pts.forEach(([x, y]) => {
+          if (x < 0 || y < 0 || x >= page.width || y >= page.height) return;
+          const pa = a.getImageData(Math.round(x), Math.round(y), 1, 1).data;
+          const pb = b.getImageData(Math.round(x), Math.round(y), 1, 1).data;
+          if (Math.abs(pa[0] - pb[0]) + Math.abs(pa[1] - pb[1]) + Math.abs(pa[2] - pb[2]) > 12) diff++;
+        });
+        if (!diff) failed.push({ page: pi + 1, id: r.id });
+      });
+    });
+    return { checked, failed };
+  }
+
+  function showSelfCheck() {
+    const box = $('exportSelfCheck');
+    const r = verifyMasks();
+    box.hidden = false;
+    if (r.checked === 0) {
+      box.className = 'self-check warn';
+      box.textContent = '自检：当前文档还没有打码区域，导出的将是原图。';
+    } else if (r.failed.length) {
+      box.className = 'self-check warn';
+      box.textContent = `自检发现 ${r.failed.length}/${r.checked} 个区域未产生可见遮挡（第 ${[...new Set(r.failed.map((x) => x.page))].join('、')} 页），建议改用「纯色」或提高遮挡强度后再导出。`;
+    } else {
+      box.className = 'self-check';
+      box.textContent = `自检通过：${r.checked} 个打码区域均已生效，导出页为栅格化图像，不含可提取的原文文字层。`;
+    }
+  }
+
+  function openExportModal() {
+    const d = state.doc;
+    if (!d) return;
+    const regions = d.pages.reduce((s, p) => s + p.regions.length, 0);
+    const lines = d.pages.reduce((s, p) => s + p.lines.length, 0);
+    $('exportStat').innerHTML =
+      `<span><b>${d.pages.length}</b><span>页面</span></span>` +
+      `<span><b>${regions}</b><span>打码区域</span></span>` +
+      `<span><b>${lines}</b><span>OCR 文本框</span></span>`;
+    $('exportSelfCheck').hidden = true;
+    if ($('exportVerify').checked) showSelfCheck();
+    $('exportModal').hidden = false;
   }
 
   async function exportFile() {
@@ -1201,6 +1492,111 @@
     const willOpen = !el.classList.contains('open');
     el.classList.toggle('open', willOpen);
     $('drawerBackdrop').classList.toggle('show', willOpen);
+  }
+
+  // ==================== 文字校对工作台 ====================
+  let proofIssues = [], proofIgnored = new Set();
+
+  function openProofModal() {
+    $('proofModal').hidden = false;
+    $('proofText').focus();
+  }
+
+  function proofPreviewText() {
+    const base = $('proofText').value;
+    return window.MaskProofread
+      ? MaskProofread.apply(base, proofIssues, proofIssues.filter((x) => x.suggestion !== undefined && !proofIgnored.has(x.id)).map((x) => x.id))
+      : base;
+  }
+
+  function runProofread() {
+    if (!window.MaskProofread) { toast('校对引擎未加载'); return; }
+    const text = $('proofText').value;
+    const r = MaskProofread.check(text, { sensitiveWords: state.sensitiveWords });
+    proofIssues = r.issues;
+    proofIgnored = new Set();
+    renderProofIssues();
+    toast(r.issues.length ? `校对完成：发现 ${r.issues.length} 处待确认问题` : '校对完成：未发现问题');
+  }
+
+  function renderProofIssues() {
+    const box = $('proofIssues');
+    const text = $('proofText').value;
+    const visible = proofIssues.filter((x) => !proofIgnored.has(x.id));
+    $('proofChars').textContent = text.length + ' 字';
+    $('proofIssueCount').textContent = String(visible.length);
+    $('proofStats').textContent = `${text.length} 字 · ${visible.length} 处待确认`;
+    $('proofApplyBtn').disabled = !proofIssues.some((x) => x.suggestion !== undefined && x.end > x.start && !proofIgnored.has(x.id));
+    const preview = $('proofPreview');
+    const pv = proofPreviewText();
+    preview.innerHTML = pv ? escapeHTML(pv) : '<span class="proof-empty">校对后文本会显示在这里</span>';
+    if (!visible.length) {
+      box.innerHTML = '<div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-check"/></svg><p>没有待确认的问题<br>可以复制或导出校对后文本</p></div>';
+      return;
+    }
+    box.innerHTML = '';
+    visible.forEach((x) => {
+      const row = document.createElement('div');
+      row.className = 'proof-issue' + (x.suggestion === '' || x.end <= x.start ? ' info' : '');
+      const orig = x.end > x.start
+        ? escapeHTML(text.slice(Math.max(0, x.start - 12), x.start)) +
+          '<mark>' + escapeHTML(text.slice(x.start, x.end)) + '</mark>' +
+          escapeHTML(text.slice(x.end, x.end + 12))
+        : escapeHTML(x.note);
+      row.innerHTML =
+        `<div class="proof-issue-head"><span class="proof-issue-type${x.severity === 'danger' ? ' danger' : x.severity === 'info' ? ' info' : ''}">${escapeHTML(x.label)}</span>` +
+        `<span class="proof-issue-idx">位置 ${x.start + 1}</span></div>` +
+        `<div class="proof-orig">${orig}</div>` +
+        (x.suggestion !== undefined && x.end > x.start ? `<div class="proof-sug">建议：${escapeHTML(x.suggestion) || '（删除）'}</div>` : '') +
+        (x.note && x.end > x.start ? `<div class="proof-note-small">${escapeHTML(x.note)}</div>` : '') +
+        `<div class="proof-ops">` +
+        (x.suggestion !== undefined && x.end > x.start ? `<button data-act="adopt">采纳建议</button>` : '') +
+        `<button data-act="ignore">忽略</button></div>`;
+      row.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+        if (b.dataset.act === 'ignore') { proofIgnored.add(x.id); renderProofIssues(); return; }
+        $('proofText').value = MaskProofread.apply(text, [x], [x.id]);
+        runProofread();
+      }));
+      box.appendChild(row);
+    });
+  }
+
+  function adoptAllProof() {
+    const t = $('proofText').value;
+    const ids = proofIssues.filter((x) => x.suggestion !== undefined && x.end > x.start && !proofIgnored.has(x.id)).map((x) => x.id);
+    if (!ids.length) return;
+    $('proofText').value = MaskProofread.apply(t, proofIssues, ids);
+    runProofread();
+    toast(`已采纳 ${ids.length} 条建议`);
+  }
+
+  function importProofFromOcr() {
+    const page = currentPage();
+    if (!page || !page.lines.length) { toast('当前页还没有 OCR 识别结果'); return; }
+    $('proofText').value = page.lines.map((l) => l.text).join('\n');
+    runProofread();
+    toast(`已导入 ${page.lines.length} 行识别文本`);
+  }
+
+  async function copyProofText() {
+    const t = proofPreviewText() || $('proofText').value;
+    try {
+      await navigator.clipboard.writeText(t);
+      toast('校对后文本已复制');
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = t; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+      toast('校对后文本已复制');
+    }
+  }
+
+  function exportProofText() {
+    const t = proofPreviewText() || $('proofText').value;
+    if (!t) { toast('没有可导出的文本'); return; }
+    const url = URL.createObjectURL(new Blob([t], { type: 'text/plain;charset=utf-8' }));
+    download(url, '校对后文本.txt');
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
   // ==================== 事件绑定 ====================
@@ -1265,10 +1661,13 @@
       if (!state.doc) return;
       e.preventDefault();
       let { dx, dy } = normalizeWheel(e);
-      if (e.shiftKey && !e.ctrlKey) { const t = dx; dx = dy; dy = t; }
+      // Mac 用 ⌘(metaKey) + 滚轮、Windows 用 Ctrl(ctrlKey) + 滚轮缩放；
+      // 触控板捏合在 Chrome/Safari 中同样映射为 ctrlKey，因此一并处理。
+      const modifierZoom = !!(e.ctrlKey || e.metaKey);
+      if (e.shiftKey && !modifierZoom) { const t = dx; dx = dy; dy = t; }
       const a = wheelAccum;
-      if (a.ctrl !== !!e.ctrlKey) flushWheel(); // 缩放/平移模式切换，先冲刷避免混用锚点
-      a.ctrl = !!e.ctrlKey;
+      if (a.ctrl !== modifierZoom) flushWheel(); // 缩放/平移模式切换，先冲刷避免混用锚点
+      a.ctrl = modifierZoom;
       a.x = e.clientX; a.y = e.clientY;
       a.dx += dx; a.dy += dy;
       if (!wheelRAF) wheelRAF = requestAnimationFrame(flushWheel);
@@ -1305,9 +1704,11 @@
     $('zoomValue').addEventListener('click', () => setZoom(1));
     $('zoomFitBtn').addEventListener('click', fitZoom);
     $('ocrBtn').addEventListener('click', runOcr);
-    $('exportBtn').addEventListener('click', exportFile);
+    // 竞品式两阶段导出：标记打码区域 → 确认应用并导出（不可逆操作前给出复核清单）
+    $('exportBtn').addEventListener('click', openExportModal);
     $('undoBtn').addEventListener('click', undo);
     $('redoBtn').addEventListener('click', redo);
+    $('proofreadBtn').addEventListener('click', openProofModal);
 
     document.querySelectorAll('#viewSegment button').forEach((b) => b.addEventListener('click', () => {
       state.view = b.dataset.view;
@@ -1338,6 +1739,7 @@
       state.selectedMatches = e.target.checked ? state.matches.map((m) => m.key) : [];
       renderOcrUI(); updateSearchUI();
     });
+    $('onlySuspect').addEventListener('change', () => renderOcrUI());
 
     // 右侧设置
     document.querySelectorAll('#typeSegment button').forEach((b) => b.addEventListener('click', () => {
@@ -1361,6 +1763,10 @@
       $('colorHex').textContent = state.solidColor.toUpperCase();
     }));
     $('langSelect').addEventListener('change', (e) => { state.ocrLang = e.target.value; });
+    $('ocrEngineSelect').addEventListener('change', (e) => {
+      state.ocrEngine = e.target.value;
+      toast(state.ocrEngine === 'rapid' ? '已切换 RapidOCR · PP-OCRv4' : '已切换 Tesseract.js');
+    });
     $('highlightToggle').addEventListener('change', (e) => { state.showOcr = e.target.checked; render(); });
     $('clearRegionsBtn').addEventListener('click', clearRegions);
 
@@ -1377,9 +1783,60 @@
     $('wordAddBtn').addEventListener('click', addWord);
     $('wordInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') addWord(); });
 
+    // 规则智能检测（只给建议，人工确认后才打码）
+    $('detectBtn').addEventListener('click', () => {
+      if (!state.doc) return;
+      detectPatterns();
+      toast(state.patternMatches.length ? `检测到 ${state.patternMatches.length} 处疑似敏感信息` : '未检测到规则匹配的敏感信息');
+    });
+    $('detectRunBtn').addEventListener('click', () => {
+      if (!state.doc) return;
+      const page = currentPage();
+      if (page && !page.ocrDone) { toast('请先识别当前页文字，再运行规则检测'); return; }
+      detectPatterns();
+      toast(state.patternMatches.length ? `检测到 ${state.patternMatches.length} 处疑似敏感信息，请逐项确认` : '未检测到规则匹配的敏感信息');
+    });
+
+    // 弹窗通用关闭（背景遮罩、右上角 ×、取消）
+    document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => {
+      $(b.dataset.close).hidden = true;
+    }));
+    $('exportConfirmBtn').addEventListener('click', () => {
+      $('exportModal').hidden = true;
+      exportFile();
+    });
+    $('exportVerify').addEventListener('change', () => {
+      if ($('exportVerify').checked) showSelfCheck();
+      else $('exportSelfCheck').hidden = true;
+    });
+
+    // 文字校对工作台
+    $('proofRunBtn').addEventListener('click', runProofread);
+    $('proofImportBtn').addEventListener('click', importProofFromOcr);
+    $('proofApplyBtn').addEventListener('click', adoptAllProof);
+    $('proofCopyBtn').addEventListener('click', copyProofText);
+    $('proofExportBtn').addEventListener('click', exportProofText);
+    let proofTimer;
+    $('proofText').addEventListener('input', () => {
+      clearTimeout(proofTimer);
+      proofTimer = setTimeout(() => {
+        if (!window.MaskProofread) return;
+        proofIssues = [];
+        proofIgnored = new Set();
+        const t = $('proofText').value;
+        $('proofChars').textContent = t.length + ' 字';
+        $('proofStats').textContent = `${t.length} 字 · 点击「开始校对」检查`;
+        $('proofPreview').innerHTML = '<span class="proof-empty">校对后文本会显示在这里</span>';
+        $('proofApplyBtn').disabled = true;
+      }, 250);
+    });
+
     // 快捷键
     document.addEventListener('keydown', (e) => {
       const inField = /INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName);
+      const openModal = ['exportModal', 'proofModal'].find((id) => !$(id).hidden);
+      if (e.key === 'Escape' && openModal) { $(openModal).hidden = true; return; }
+      if (openModal) return; // 弹窗打开时不响应画布快捷键
       // 空格：按住临时切换为移动画布（输入框内不触发）
       if ((e.code === 'Space' || e.key === ' ') && !inField && !state.ocrBusy) {
         e.preventDefault();
@@ -1418,9 +1875,11 @@
       pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('vendor/pdf.worker.min.js', location.href).href;
     }
     setRangeFill($('intensityRange'));
+    $('ocrEngineSelect').value = state.ocrEngine;
     renderWordList();
     renderDocList();
     renderOcrUI();
+    renderPatternUI();
     renderRegionList();
     updateToolbar();
     updateHistoryButtons();
