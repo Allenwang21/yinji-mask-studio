@@ -452,6 +452,149 @@ button:disabled{cursor:not-allowed}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 .toast .ico{color:#7EE0B8}
 
+/* ============ 引擎说明 / 规则智能检测 ============ */
+.engine-note{font-size:10px;line-height:1.6;color:var(--text-3);margin:-4px 0 14px}
+.btn-detect{
+  width:100%;height:32px;display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  border:1px dashed #C9C9FF;border-radius:9px;background:#FAFAFF;color:var(--accent);
+  font-size:11.5px;font-weight:700;
+}
+.btn-detect:hover:not(:disabled){background:var(--accent-soft);border-style:solid}
+.btn-detect:disabled{opacity:.5}
+.pattern-summary{
+  display:flex;flex-wrap:wrap;gap:5px;margin:12px 0 8px;padding:8px;
+  border-radius:9px;background:var(--surface-2);border:1px solid var(--border);
+}
+.pattern-chip{font-size:10px;font-weight:700;padding:3px 7px;border-radius:6px;background:var(--accent-soft);color:var(--accent)}
+.pattern-chip.danger{background:#FEECEE;color:var(--red)}
+.pattern-list{max-height:260px;overflow-y:auto;margin:0 -4px;padding:0 4px}
+.pattern-group-head{
+  display:flex;align-items:center;justify-content:space-between;
+  font-size:10.5px;font-weight:700;color:var(--text-2);margin:10px 0 6px;
+}
+.pattern-group-head:first-child{margin-top:2px}
+.pattern-item{
+  display:flex;align-items:flex-start;gap:7px;padding:8px;margin-bottom:5px;
+  border:1px solid var(--border);border-radius:9px;background:var(--surface-2);
+}
+.pattern-item:hover{border-color:var(--border-strong);background:#fff}
+.pattern-item input{margin:3px 0 0;accent-color:var(--accent);flex:none;width:13px;height:13px;cursor:pointer}
+.pattern-body{flex:1;min-width:0}
+.pattern-body strong{display:block;font-size:11.5px;font-weight:700;word-break:break-all}
+.pattern-body small{display:block;font-size:10px;color:var(--text-3);margin-top:2px}
+.pattern-mark{
+  flex:none;border:1px solid #DBDCFF;background:var(--accent-soft);color:var(--accent);
+  height:22px;padding:0 7px;border-radius:6px;font-size:10px;font-weight:700;
+}
+.pattern-mark:hover{background:var(--accent);color:#fff}
+.pattern-foot{display:flex;gap:6px;margin-top:10px}
+.pattern-foot .btn{flex:1;height:30px;font-size:11px}
+.match-suspect{
+  display:inline-block;margin-left:5px;padding:1px 5px;border-radius:5px;
+  background:#FFF3E0;color:#B26A00;font-size:9px;font-weight:700;
+}
+
+/* ============ 弹窗通用 ============ */
+.modal{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:20px}
+.modal-backdrop{position:absolute;inset:0;background:rgba(20,28,50,.48);backdrop-filter:blur(3px)}
+.modal-card{
+  position:relative;width:100%;display:flex;flex-direction:column;min-height:0;
+  background:var(--surface);border:1px solid var(--border);border-radius:18px;
+  box-shadow:var(--shadow-lg);overflow:hidden;
+}
+.modal-sm{max-width:440px}
+.modal-wide{max-width:1040px;height:min(760px,92vh)}
+.modal-head{
+  flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:16px 20px;border-bottom:1px solid var(--border);
+}
+.modal-head strong{font-size:15px;font-weight:700}
+.modal-title-wrap{display:flex;flex-direction:column;gap:3px}
+.modal-title-wrap small{font-size:10.5px;color:var(--text-3);font-weight:500}
+.modal-x{
+  width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:7px;
+  background:var(--surface-2);color:var(--text-2);
+}
+.modal-x:hover{background:#FEECEE;color:var(--red)}
+.modal-body{padding:18px 20px;overflow-y:auto}
+.modal-foot{
+  flex:none;display:flex;justify-content:flex-end;gap:8px;
+  padding:12px 20px;border-top:1px solid var(--border);background:var(--surface-2);
+}
+.export-stat{
+  display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;padding:12px;
+  border-radius:11px;background:var(--accent-soft);border:1px solid #DBDCFF;
+}
+.export-stat b{font-size:19px;color:var(--accent);display:block;line-height:1.1}
+.export-stat span{font-size:10px;color:var(--text-2);font-weight:700}
+.export-checks{margin:0 0 14px;padding-left:18px;font-size:11.5px;line-height:1.9;color:var(--text-2)}
+.self-check{
+  margin-top:12px;padding:10px 12px;border-radius:9px;font-size:11.5px;line-height:1.7;
+  background:var(--green-soft);border:1px solid #C9EDDF;color:#0F7A58;
+}
+.self-check.warn{background:#FFF3E0;border-color:#F5D9A8;color:#9A6200}
+
+/* ============ 文字校对工作台 ============ */
+.proof-toolbar{
+  flex:none;display:flex;align-items:center;gap:7px;flex-wrap:wrap;
+  padding:11px 20px;border-bottom:1px solid var(--border);background:var(--surface-2);
+}
+.proof-toolbar .btn{height:30px;font-size:11px;padding:0 11px}
+.proof-stats{margin-left:auto;font-size:11px;font-weight:700;color:var(--text-2)}
+.proof-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 360px}
+.proof-left,.proof-right{min-height:0;display:flex;flex-direction:column;padding:14px 16px}
+.proof-right{border-left:1px solid var(--border);background:var(--surface-2)}
+.proof-label{
+  display:flex;align-items:center;gap:8px;font-size:11.5px;font-weight:700;
+  color:var(--text-2);margin-bottom:8px;
+}
+.proof-label span{font-size:10px;color:var(--text-3);font-weight:600}
+.proof-label-sub{margin-top:12px}
+#proofText{
+  flex:1;min-height:180px;width:100%;resize:none;padding:14px;
+  border:1px solid var(--border-strong);border-radius:11px;background:var(--surface-2);
+  outline:none;font-size:13px;line-height:1.85;color:var(--text);
+}
+#proofText:focus{border-color:var(--accent);background:#fff;box-shadow:0 0 0 3px var(--accent-ring)}
+.proof-preview{
+  min-height:96px;max-height:150px;overflow-y:auto;padding:12px;
+  border:1px solid var(--border);border-radius:11px;background:var(--surface-2);
+  font-size:12px;line-height:1.85;white-space:pre-wrap;word-break:break-word;
+}
+.proof-empty{color:var(--text-3);font-size:11px}
+.proof-issues{flex:1;min-height:0;overflow-y:auto;margin:0 -4px;padding:0 4px}
+.proof-issue{
+  padding:10px;margin-bottom:7px;border:1px solid var(--border);border-radius:10px;
+  background:#fff;transition:border-color .15s;
+}
+.proof-issue:hover{border-color:#C9C9FF}
+.proof-issue.done{opacity:.5}
+.proof-issue-head{display:flex;align-items:center;gap:6px;margin-bottom:6px}
+.proof-issue-type{font-size:9.5px;font-weight:800;padding:2px 6px;border-radius:5px;background:var(--accent-soft);color:var(--accent)}
+.proof-issue-type.danger{background:#FEECEE;color:var(--red)}
+.proof-issue-type.info{background:#E9F3FF;color:#2C7BC4}
+.proof-issue-idx{font-size:10px;color:var(--text-3);margin-left:auto}
+.proof-orig{font-size:12px;font-weight:700;word-break:break-all}
+.proof-orig mark{background:#FFE3E6;color:#B32435;border-radius:3px;padding:0 2px}
+.proof-sug{font-size:11.5px;color:var(--green);margin-top:4px;word-break:break-all}
+.proof-note-small{font-size:10px;color:var(--text-3);margin-top:4px;line-height:1.5}
+.proof-ops{display:flex;gap:5px;margin-top:8px}
+.proof-ops button{
+  height:23px;padding:0 9px;border:1px solid var(--border);border-radius:6px;
+  background:var(--surface-2);color:var(--text-2);font-size:10px;font-weight:700;
+}
+.proof-ops button:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.proof-foot{flex:none;padding:10px 20px 12px;border-top:1px solid var(--border);background:var(--surface)}
+.engine-badges{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:7px}
+.engine-badges span{
+  font-size:10px;font-weight:700;padding:3px 8px;border-radius:6px;
+  background:var(--accent-soft);color:var(--accent);
+}
+.proof-note{font-size:10px;line-height:1.7;color:var(--text-3);margin:0}
+.proof-note b{color:var(--text-2)}
+.proof-note a{color:var(--accent);text-decoration:none}
+.proof-note a:hover{text-decoration:underline}
+
 /* ============ 响应式 / 多端适配 ============ */
 @media (max-width:1280px){
   .layout{grid-template-columns:212px minmax(0,1fr) 274px}
@@ -515,4 +658,14 @@ button:disabled{cursor:not-allowed}
   .dropzone-card{width:calc(100% - 24px);padding:24px 18px}
   .statusbar #statusSize{display:none}
   .status-left .status-chip{max-width:110px}
+  .modal{padding:10px}
+  .modal-wide{height:94vh}
+  .proof-grid{grid-template-columns:minmax(0,1fr);overflow-y:auto}
+  .proof-right{border-left:0;border-top:1px solid var(--border)}
+  .proof-left{min-height:300px}
+  .proof-right{min-height:260px}
+  .proof-issues{max-height:260px}
+  .proof-foot{max-height:140px;overflow-y:auto}
+  .proof-stats{margin-left:0;width:100%}
+  #proofreadBtn span{display:none}
 }
