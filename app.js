@@ -980,6 +980,12 @@
     if (q && state.matches.length) toast(`找到 ${state.matches.length} 处匹配`);
   }
 
+  // 命中的关键词原文（用于区域标注与提示，明确「只打码关键词、不打码整句」）
+  function keywordOf(m) {
+    const q = $('searchInput').value.trim();
+    return q || (m.text || '').slice(m.pos, m.pos + 1);
+  }
+
   function rectForMatch(m) {
     const page = currentPage();
     // 只留极小的安全边距，避免遮到关键词两侧的非命中文字
@@ -992,20 +998,26 @@
     };
   }
 
+  function addKeywordRegion(m) {
+    const r = addRegion(rectForMatch(m));
+    if (r) r.keyword = keywordOf(m);
+    return r;
+  }
+
   function maskMatch(index) {
     const m = state.matches[index];
     if (!m) return;
-    addRegion(rectForMatch(m));
+    addKeywordRegion(m);
     snapshot(); renderAll();
-    toast('已对该候选打码');
+    toast(`已仅打码关键词「${keywordOf(m)}」`);
   }
 
   function maskAllMatches() {
     if (!state.matches.length) return;
-    const n = state.matches.length;
-    state.matches.forEach((m) => addRegion(rectForMatch(m)));
+    const n = state.matches.length, kw = keywordOf(state.matches[0]);
+    state.matches.forEach((m) => addKeywordRegion(m));
     snapshot(); renderAll();
-    toast(`已批量打码 ${n} 处文字`);
+    toast(`已仅打码关键词「${kw}」共 ${n} 处`);
   }
 
   function maskSelectedMatches() {
@@ -1013,9 +1025,9 @@
     const sel = new Set(state.selectedMatches);
     const targets = state.matches.filter((m) => sel.has(m.key));
     if (!targets.length) return;
-    targets.forEach((m) => addRegion(rectForMatch(m)));
+    targets.forEach((m) => addKeywordRegion(m));
     snapshot(); renderAll();
-    toast(`已打码选中 ${targets.length} 处文字`);
+    toast(`已仅打码关键词「${keywordOf(targets[0])}」共 ${targets.length} 处`);
   }
 
   function focusMatch(index) {
@@ -1350,7 +1362,7 @@
       item.dataset.type = r.type;
       item.innerHTML =
         `<span class="region-dot"><svg class="ico"><use href="#${TYPE_ICON[r.type]}"/></svg></span>` +
-        `<span class="region-meta"><strong>${i + 1}. ${TYPE_LABEL[r.type]}</strong><small>${r.w} × ${r.h} · 强度 ${r.intensity}</small></span>` +
+        `<span class="region-meta"><strong>${i + 1}. ${TYPE_LABEL[r.type]}</strong><small>${r.w} × ${r.h} · 强度 ${r.intensity}${r.keyword ? ' · 仅关键词「' + escapeHTML(r.keyword) + '」' : ''}</small></span>` +
         `<button class="region-del" title="删除区域"><svg class="ico ico-sm"><use href="#i-trash"/></svg></button>`;
       item.addEventListener('click', () => { state.selectedRegionId = r.id; render(); renderRegionList(); });
       item.querySelector('.region-del').addEventListener('click', (e) => { e.stopPropagation(); removeRegion(r.id); });
