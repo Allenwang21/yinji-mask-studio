@@ -362,10 +362,10 @@
         const b = m.bbox;
         const active = i === state.activeMatch;
         ctx.fillStyle = active ? 'rgba(22,169,122,.16)' : 'rgba(22,169,122,.07)';
-        ctx.fillRect(b.x0 - 3, b.y0 - 3, b.x1 - b.x0 + 6, b.y1 - b.y0 + 6);
+        ctx.fillRect(b.x0 - 2, b.y0 - 2, b.x1 - b.x0 + 4, b.y1 - b.y0 + 4);
         ctx.strokeStyle = active ? 'rgba(22,169,122,1)' : 'rgba(22,169,122,.65)';
         ctx.setLineDash(active ? [] : [6 / state.zoom, 4 / state.zoom]);
-        strokeRect(ctx, b.x0 - 3, b.y0 - 3, b.x1 - b.x0 + 6, b.y1 - b.y0 + 6, lw * (active ? 2.2 : 1.5));
+        strokeRect(ctx, b.x0 - 2, b.y0 - 2, b.x1 - b.x0 + 4, b.y1 - b.y0 + 4, lw * (active ? 2.2 : 1.5));
       });
       ctx.restore();
     }
@@ -747,16 +747,51 @@
     };
   }
 
-  // 仅根据命中的关键词字符区间，计算其精确边界框（不使用整行框）
+  // 估算每个字符的相对宽度，用于把 OCR 词框按字符区间切分到关键词本身。
+  // 中英文混排时汉字约为 1em、拉丁字母/数字约 0.5~0.6em，用 canvas 实测比固定系数更准。
+  let _measureCtx = null;
+  function charWidths(text) {
+    if (!_measureCtx) _measureCtx = document.createElement('canvas').getContext('2d');
+    _measureCtx.font = '100px "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif';
+    const out = [];
+    for (let i = 0; i < text.length; i++) {
+      out.push(Math.max(0.15, _measureCtx.measureText(text[i]).width / 100));
+    }
+    return out;
+  }
+
+  // 仅根据命中的关键词字符区间，计算其精确边界框（不使用整行框）。
+  // RapidOCR 的每个识别结果是一整行一个框，因此必须在词框内部按字符位置插值，
+  // 否则搜索「手机号」会把「手机号13800138000」整行一起打码。
   function keywordBBox(line, pos, len) {
     const end = pos + len;
-    const hits = (line.spans || []).filter((s) => s.start < end && s.end > pos);
-    if (!hits.length) return line.bbox;
+    const text = line.text || '';
+    const parts = [];
+    (line.spans || []).forEach((s) => {
+      const a = Math.max(pos, s.start), b = Math.min(end, s.end);
+      if (b <= a) return;
+      const seg = text.slice(s.start, s.end);
+      const ws = charWidths(seg);
+      const total = ws.reduce((x, y) => x + y, 0) || 1;
+      let before = 0, inside = 0;
+      for (let i = 0; i < ws.length; i++) {
+        const idx = s.start + i;
+        if (idx < a) before += ws[i];
+        else if (idx < b) inside += ws[i];
+      }
+      const w = s.bbox.x1 - s.bbox.x0;
+      parts.push({
+        x0: s.bbox.x0 + w * before / total,
+        x1: s.bbox.x0 + w * (before + inside) / total,
+        y0: s.bbox.y0, y1: s.bbox.y1
+      });
+    });
+    if (!parts.length) return line.bbox;
     return {
-      x0: Math.min(...hits.map((s) => s.bbox.x0)),
-      y0: Math.min(...hits.map((s) => s.bbox.y0)),
-      x1: Math.max(...hits.map((s) => s.bbox.x1)),
-      y1: Math.max(...hits.map((s) => s.bbox.y1))
+      x0: Math.min(...parts.map((p) => p.x0)),
+      y0: Math.min(...parts.map((p) => p.y0)),
+      x1: Math.max(...parts.map((p) => p.x1)),
+      y1: Math.max(...parts.map((p) => p.y1))
     };
   }
 
@@ -947,7 +982,8 @@
 
   function rectForMatch(m) {
     const page = currentPage();
-    const pad = Math.max(2, (m.bbox.y1 - m.bbox.y0) * 0.12);
+    // 只留极小的安全边距，避免遮到关键词两侧的非命中文字
+    const pad = clamp((m.bbox.y1 - m.bbox.y0) * 0.05, 1.5, 3);
     return {
       x: clamp(m.bbox.x0 - pad, 0, page.width),
       y: clamp(m.bbox.y0 - pad, 0, page.height),
@@ -1130,7 +1166,7 @@
 
   function rectForPattern(x) {
     const page = currentPage();
-    const pad = Math.max(2, (x.bbox.y1 - x.bbox.y0) * 0.12);
+    const pad = clamp((x.bbox.y1 - x.bbox.y0) * 0.05, 1.5, 3);
     return {
       x: clamp(x.bbox.x0 - pad, 0, page.width),
       y: clamp(x.bbox.y0 - pad, 0, page.height),
