@@ -252,11 +252,22 @@
             <label class="switch-label"><input type="checkbox" id="highlightToggle" checked><span class="switch"></span><span>高亮匹配关键词</span></label>
           </div>
           <div class="ocr-result-head">
-            <span>识别文本框</span>
+            <span>匹配候选</span>
             <div class="ocr-head-actions">
-              <button class="mask-all-btn" id="maskAllBtn" disabled>搜索结果全部打码</button>
-              <span class="badge badge-soft" id="ocrBoxCount">0</span>
+              <button class="mask-all-btn" id="maskAllBtn" disabled>全部打码</button>
+              <span class="badge badge-soft" id="matchCount">0</span>
             </div>
+          </div>
+          <div class="match-panel" id="matchPanel" hidden>
+            <div class="match-toolbar">
+              <label class="match-select-all"><input type="checkbox" id="matchSelectAll"><span>全选</span></label>
+              <button class="mask-selected-btn" id="maskSelectedBtn" disabled>打码选中 <span id="selectedCount">0</span></button>
+            </div>
+            <div class="match-list" id="matchList"></div>
+          </div>
+          <div class="ocr-result-head ocr-result-subhead">
+            <span>识别文本框</span>
+            <span class="badge badge-soft" id="ocrBoxCount">0</span>
           </div>
           <div class="ocr-lines" id="ocrLines">
             <div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-scan"/></svg><p>点击工具栏「识别当前页文字」<br>开始 OCR 识别</p></div>
