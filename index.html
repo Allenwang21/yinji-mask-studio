@@ -69,6 +69,9 @@
         <button data-view="after" class="active" title="查看打码效果">打码后</button>
         <button data-view="compare" title="拖动分割线对比"><svg class="ico ico-sm"><use href="#i-split"/></svg> 对比</button>
       </div>
+      <button class="btn btn-ghost" id="proofreadBtn" title="打开文字校对工作台">
+        <svg class="ico"><use href="#i-sparkle"/></svg><span>文字校对</span>
+      </button>
       <button class="btn btn-primary" id="exportBtn" disabled>
         <svg class="ico"><use href="#i-download"/></svg><span>导出成品</span>
       </button>
@@ -195,7 +198,7 @@
           <span class="status-div"></span>
           <span id="statusOcr">OCR 未运行</span>
           <span class="status-div"></span>
-          <span class="kbd-hint">Ctrl+Z 撤销 · Del 删除 · 滚轮缩放</span>
+          <span class="kbd-hint">⌘/Ctrl + 滚轮缩放 · 空格拖拽 · Ctrl+Z 撤销 · Del 删除</span>
         </div>
       </div>
     </main>
@@ -234,7 +237,7 @@
             </div>
           </div>
 
-          <div class="settings-note"><svg class="ico ico-sm"><use href="#i-info"/></svg><span>在画布上按住并拖拽即可框选打码区域；单击不会创建区域。</span></div>
+          <div class="settings-note"><svg class="ico ico-sm"><use href="#i-info"/></svg><span id="maskHint">在画布上按住并拖拽即可框选打码区域；单击不会创建区域。Mac 用 ⌘ + 滚轮、Windows 用 Ctrl + 滚轮缩放。</span></div>
         </div>
       </section>
 
@@ -244,6 +247,10 @@
         </div>
         <div class="panel-body">
           <div class="ocr-config">
+            <select id="ocrEngineSelect" title="开源识别引擎">
+              <option value="rapid">RapidOCR · PP-OCRv4（Apache-2.0）</option>
+              <option value="tesseract">Tesseract.js（Apache-2.0）</option>
+            </select>
             <select id="langSelect" title="识别语言">
               <option value="chi_sim+eng">中文 + 英文</option>
               <option value="chi_sim">仅中文</option>
@@ -251,6 +258,7 @@
             </select>
             <label class="switch-label"><input type="checkbox" id="highlightToggle" checked><span class="switch"></span><span>高亮匹配关键词</span></label>
           </div>
+          <p class="engine-note">两个引擎均为开源、完全本地推理；RapidOCR 模型下载后缓存于浏览器，失败自动回退 Tesseract.js。</p>
           <div class="ocr-result-head">
             <span>匹配候选</span>
             <div class="ocr-head-actions">
@@ -261,6 +269,7 @@
           <div class="match-panel" id="matchPanel" hidden>
             <div class="match-toolbar">
               <label class="match-select-all"><input type="checkbox" id="matchSelectAll"><span>全选</span></label>
+              <label class="match-select-all"><input type="checkbox" id="onlySuspect"><span>仅看存疑</span></label>
               <button class="mask-selected-btn" id="maskSelectedBtn" disabled>打码选中 <span id="selectedCount">0</span></button>
             </div>
             <div class="match-list" id="matchList"></div>
@@ -272,6 +281,21 @@
           <div class="ocr-lines" id="ocrLines">
             <div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-scan"/></svg><p>点击工具栏「识别当前页文字」<br>开始 OCR 识别</p></div>
           </div>
+        </div>
+      </section>
+
+      <section class="panel panel-patterns">
+        <div class="panel-head">
+          <div class="panel-title"><svg class="ico"><use href="#i-sparkle"/></svg><span>规则智能检测</span></div>
+          <button class="text-btn" id="detectBtn" disabled>重新检测</button>
+        </div>
+        <div class="panel-body">
+          <button class="btn btn-detect" id="detectRunBtn" disabled>
+            <svg class="ico"><use href="#i-search"/></svg>扫描当前页敏感信息
+          </button>
+          <p class="hint hint-tight">按身份证（校验码）、手机号、银行卡（Luhn）、邮箱、日期等规则检测，仅给建议、不自动打码。</p>
+          <div class="pattern-summary" id="patternSummary" hidden></div>
+          <div class="pattern-list" id="patternList" hidden></div>
         </div>
       </section>
 
@@ -290,6 +314,71 @@
   </div>
 </div>
 
+<!-- ============ 导出确认（标记 → 应用 两阶段） ============ -->
+<div class="modal" id="exportModal" hidden>
+  <div class="modal-backdrop" data-close="exportModal"></div>
+  <div class="modal-card modal-sm">
+    <div class="modal-head">
+      <strong>应用打码并导出</strong>
+      <button class="modal-x" data-close="exportModal" title="关闭"><svg class="ico ico-sm"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="modal-body">
+      <div class="export-stat" id="exportStat"></div>
+      <ul class="export-checks">
+        <li>导出为逐页栅格化图像，原文文字层、批注与元数据不会保留</li>
+        <li>导出即不可逆，原文件保持不变，成品自动加「_已打码」后缀</li>
+        <li>建议先用「原图 / 打码后 / 对比」逐页复核后再导出</li>
+      </ul>
+      <label class="switch-label"><input type="checkbox" id="exportVerify" checked><span class="switch"></span><span>确认前自检遮挡是否真正生效</span></label>
+      <div class="self-check" id="exportSelfCheck" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close="exportModal">取消</button>
+      <button class="btn btn-primary" id="exportConfirmBtn">确认导出</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 文字校对工作台 ============ -->
+<div class="modal" id="proofModal" hidden>
+  <div class="modal-backdrop" data-close="proofModal"></div>
+  <div class="modal-card modal-wide">
+    <div class="modal-head">
+      <div class="modal-title-wrap"><strong>文字校对工作台</strong><small>本地规则引擎 · 文本不离开设备</small></div>
+      <button class="modal-x" data-close="proofModal" title="关闭"><svg class="ico ico-sm"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="proof-toolbar">
+      <button class="btn btn-primary" id="proofRunBtn">开始校对</button>
+      <button class="btn" id="proofImportBtn">从 OCR 结果导入</button>
+      <button class="btn" id="proofApplyBtn" disabled>采纳全部建议</button>
+      <button class="btn" id="proofCopyBtn">复制校对后文本</button>
+      <button class="btn" id="proofExportBtn">导出 TXT</button>
+      <span class="proof-stats" id="proofStats"></span>
+    </div>
+    <div class="proof-grid">
+      <div class="proof-left">
+        <div class="proof-label">原文 <span id="proofChars">0 字</span></div>
+        <textarea id="proofText" spellcheck="false" placeholder="粘贴或输入需要校对的文字，也可以点击「从 OCR 结果导入」把当前页识别结果带进来…"></textarea>
+        <div class="proof-label proof-label-sub">采纳建议后的预览</div>
+        <div class="proof-preview" id="proofPreview"><span class="proof-empty">校对后文本会显示在这里</span></div>
+      </div>
+      <div class="proof-right">
+        <div class="proof-label">校对结果 <span class="badge badge-soft" id="proofIssueCount">0</span></div>
+        <div class="proof-issues" id="proofIssues">
+          <div class="empty-mini empty-mini-sm"><svg class="ico"><use href="#i-sparkle"/></svg><p>点击「开始校对」<br>按错别字 / 标点 / 语病 / 敏感词四类检查</p></div>
+        </div>
+      </div>
+    </div>
+    <div class="proof-foot">
+      <div class="engine-badges">
+        <span>拼写纠错</span><span>标点检查</span><span>语病搭配</span><span>敏感词检测</span>
+      </div>
+      <p class="proof-note">说明：<b>飞鹰智能文本校对系统</b>（哈工大讯飞联合实验室 / 科大讯飞，feiying.iflytek.com）是<b>商业服务，并非开源项目</b>，无法作为开源组件引入这个纯本地静态站点。本工作台参照其公开的四类能力，用本地内置规则与错别字对照表实现，开源参考：pycorrector、CTCResources。如需官方服务可访问
+        <a href="https://feiying.iflytek.com/" target="_blank" rel="noopener noreferrer">feiying.iflytek.com</a>（外部站点，会离开本应用）。</p>
+    </div>
+  </div>
+</div>
+
 <div class="drawer-backdrop" id="drawerBackdrop"></div>
 <div class="toast" id="toast"><svg class="ico"><use href="#i-check"/></svg><span id="toastText"></span></div>
 <input type="file" id="fileInput" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" multiple hidden>
@@ -297,6 +386,7 @@
 <script src="vendor/pdf.min.js"></script>
 <script src="vendor/tesseract.min.js"></script>
 <script src="vendor/jspdf.umd.min.js"></script>
+<script src="proofread.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
